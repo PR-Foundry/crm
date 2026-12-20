@@ -15,24 +15,39 @@
     "
   >
     <template v-if="!isMobileView">
-      <Button
+      <!-- a script action's own key shows in its tooltip -->
+      <ShortcutTooltip
         v-for="action in normalActions.slice(0, visible)"
         :key="action.label"
         :label="action.label"
-        :disabled="Boolean(action.disabled)"
-        @click="action.onClick(close)"
+        :combo="action.shortcut && getShortcutCombo(action.shortcut)"
+        :disabled="!action.shortcut"
       >
-        <template v-if="action.icon" #prefix>
-          <Icon :icon="action.icon" class="h-4 w-4" />
-        </template>
-      </Button>
+        <Button
+          :label="action.label"
+          :variant="action.solid ? 'solid' : 'subtle'"
+          :disabled="Boolean(action.disabled)"
+          @click="action.onClick(close)"
+        >
+          <template v-if="action.icon" #prefix>
+            <Icon :icon="action.icon" class="h-4 w-4" />
+          </template>
+        </Button>
+      </ShortcutTooltip>
     </template>
     <DropdownSheet
       v-if="groupedActions.length"
+      v-model:open="menuOpen"
       :options="groupedActions"
       :title="__('Actions')"
     >
-      <Button icon="lucide-more-horizontal" label="" />
+      <ShortcutTooltip
+        :label="__('More actions')"
+        :combo="getShortcutCombo(SHORTCUTS.moreMenu)"
+        :disabled="isMobileView"
+      >
+        <Button icon="lucide-ellipsis" :label="__('More actions')" />
+      </ShortcutTooltip>
     </DropdownSheet>
   </div>
   <template v-if="groupedWithLabelActions.length && !isMobileView">
@@ -51,6 +66,10 @@
 import { computed, useTemplateRef } from 'vue'
 import { Dropdown } from 'frappe-ui'
 import DropdownSheet from '@/components/DropdownSheet.vue'
+import ShortcutTooltip from '@/components/ShortcutTooltip.vue'
+import { SHORTCUTS, getShortcutCombo, matchesShortcut } from '@/utils/shortcuts'
+import { useShortcut } from '@/composables/useKeyboardShortcuts'
+import { flattenCommandActions } from '@/utils/commandPalette'
 import Icon from '@/components/Icon.vue'
 import { useFittedActions } from '@/composables/fittedActions'
 import { isMobileView } from '@/composables/settings'
@@ -60,6 +79,29 @@ import { spriteIcon } from '@/utils/spriteIcon'
 const props = defineProps({
   actions: { type: [Object, Array, undefined], default: () => [] },
   close: { type: Function, default: () => {} },
+  // the page's own ⋯ items, after the script's: one ⋯ for both
+  menuActions: { type: Array, default: () => [] },
+})
+
+// the page opens ⋯ from the `.` key; false when there is none; the header's
+// right-click lists ⋯'s options
+const menuOpen = defineModel('menuOpen', { type: Boolean, default: false })
+defineExpose({
+  hasMenu: computed(() => groupedActions.value.length > 0),
+  menuOptions: computed(() => groupedActions.value),
+})
+
+// a script action's own key (Shift + a letter) runs it, in ⋯ or a menu too
+const findKeyedAction = (event) =>
+  flattenCommandActions(props.actions).find(
+    (action) =>
+      action.shortcut &&
+      !action.disabled &&
+      matchesShortcut(event, action.shortcut),
+  )
+useShortcut({
+  match: findKeyedAction,
+  action: (event) => findKeyedAction(event).onClick(props.close),
 })
 
 const normalActions = computed(() => {
@@ -67,8 +109,10 @@ const normalActions = computed(() => {
 })
 
 // only grouped actions with a button label stay out of ⋯
-const mayShowMenu = computed(() =>
-  props.actions.some((action) => !(action.group && action.buttonLabel)),
+const mayShowMenu = computed(
+  () =>
+    props.menuActions.length > 0 ||
+    props.actions.some((action) => !(action.group && action.buttonLabel)),
 )
 
 // buttons keep their labels; any number of them may move into ⋯
@@ -134,6 +178,27 @@ const groupedActions = computed(() => {
       _actions.push(action)
     })
 
+  _actions.push(...getMenuGroups(props.menuActions))
   return _actions
 })
+
+// ⋯'s own items: a run of plain items is a group without a heading, and an
+// item with `group` and `options` is a labelled section in its place
+function getMenuGroups(items) {
+  const groups = []
+  let run = null
+  for (const item of items) {
+    if (item.group) {
+      groups.push(item)
+      run = null
+      continue
+    }
+    if (!run) {
+      run = { group: `More ${groups.length + 1}`, hideLabel: true, options: [] }
+      groups.push(run)
+    }
+    run.options.push(item)
+  }
+  return groups
+}
 </script>

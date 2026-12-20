@@ -27,10 +27,7 @@
           :placeholder="__('john@doe.com')"
           :validate="validateEmail"
           :fetchUsers="true"
-          :existingEmails="[
-            ...users.data.crmUsers.map((user) => user.name),
-            'admin@example.com',
-          ]"
+          :existingEmails="users.data.crmUsers.map((user) => user.email)"
           :error-message="
             (value) => __('{0} is an invalid email address', [value])
           "
@@ -96,9 +93,9 @@ const roleOptions = computed(() => {
 })
 
 const addNewUser = createResource({
-  url: 'crm.api.user.add_existing_users',
+  url: 'crm.api.team.add_existing_users',
   makeParams: () => ({
-    users: JSON.stringify(newUsers.value),
+    users: newUsers.value,
     role: role.value,
   }),
   onSuccess: () => {

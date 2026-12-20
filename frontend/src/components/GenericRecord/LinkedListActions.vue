@@ -1,61 +1,35 @@
-<!-- The page header's actions while a linkedList tab is open, or a panel
+<!-- A linkedList tab's action at the end of the tab bar, or a panel
      section's +: New, or a menu with New and Add existing when the tab links
-     records that exist. -->
+     records that exist. A phone draws a + and lists the menu in a sheet. -->
 <template>
-  <Dropdown
-    v-if="action === 'menu'"
-    :options="menu"
-    :align="compact ? 'end' : 'start'"
+  <DropdownSheet
+    v-if="items.length > 1"
+    :options="items"
+    :title="__('Add {0}', [label])"
+    align="end"
   >
     <Button
-      v-if="compact"
-      variant="ghost"
-      icon="lucide-plus"
       :label="__('Add {0}', [label])"
+      v-bind="
+        button || { iconLeft: 'lucide-plus', iconRight: 'lucide-chevron-down' }
+      "
     />
-    <Button
-      v-else
-      :label="__('Add {0}', [label])"
-      iconLeft="lucide-plus"
-      iconRight="lucide-chevron-down"
-    />
-  </Dropdown>
+  </DropdownSheet>
   <Button
-    v-else-if="action === 'new'"
-    :label="__('New {0}', [label])"
-    v-bind="compact ? COMPACT : { iconLeft: 'lucide-plus' }"
-    @click="create"
-  />
-  <Button
-    v-else-if="action === 'link'"
-    :label="__('Add existing {0}', [label])"
-    v-bind="compact ? COMPACT : { iconLeft: 'lucide-link' }"
-    @click="showPicker = true"
-  />
-  <component
-    :is="createDialog.component"
-    v-if="createDialog.show && createDialog.component"
-    v-model="createDialog.show"
-    v-bind="createDialog.props"
-    :defaults="createDialog.defaults"
-  />
-  <LinkExistingDialog
-    v-if="action === 'menu' || action === 'link'"
-    v-model:open="showPicker"
-    :doctype="doctype"
-    :fieldname="fieldname"
-    :value="value"
-    :label="label"
-    @linked="emit('linked')"
+    v-else-if="items.length"
+    :label="items[0].label"
+    v-bind="button || { iconLeft: items[0].icon }"
+    @click="items[0].onClick"
   />
 </template>
 
 <script setup>
-import LinkExistingDialog from '@/components/GenericRecord/LinkExistingDialog.vue'
-import { useLinkedListCreate } from '@/data/linkedList'
-import { getLinkedListAction } from '@/utils/pageExtensions'
-import { Button, Dropdown } from 'frappe-ui'
-import { computed, ref } from 'vue'
+import DropdownSheet from '@/components/DropdownSheet.vue'
+import { getLinkedListItems } from '@/components/GenericRecord/linkedListActions'
+import { isPhone } from '@/composables/phone'
+import { TAB_ACTION_BUTTON } from '@/utils/recordPagePhone'
+import { Button } from 'frappe-ui'
+import { computed } from 'vue'
 
 const props = defineProps({
   // the doctype listed, its Link field that points here, and this record's name
@@ -72,36 +46,18 @@ const props = defineProps({
   compact: { type: Boolean, default: false },
 })
 
-const COMPACT = { variant: 'ghost', icon: 'lucide-plus' }
+// a + icon in a panel section's header or a phone's tab row; else labelled
+const button = computed(() => {
+  if (props.compact) return { variant: 'ghost', icon: 'lucide-plus' }
+  return isPhone.value ? TAB_ACTION_BUTTON : null
+})
 
 const emit = defineEmits(['linked'])
 
 const label = computed(() => __(props.label || props.doctype))
-const action = computed(() =>
-  getLinkedListAction(
-    props.linkedList.resource.data?.permissions,
-    props.addExisting,
-  ),
+
+// New and Add existing, as its right-click menus list them too
+const items = computed(() =>
+  getLinkedListItems({ ...props, onLinked: () => emit('linked') }),
 )
-
-// the linked doctype's list script `create`, else Quick Entry
-const { create, dialog: createDialog } = useLinkedListCreate(
-  props.doctype,
-  props.linkedList,
-)
-
-const menu = computed(() => [
-  {
-    label: __('New {0}', [label.value]),
-    icon: 'lucide-plus',
-    onClick: create,
-  },
-  {
-    label: __('Add existing {0}', [label.value]),
-    icon: 'lucide-link',
-    onClick: () => (showPicker.value = true),
-  },
-])
-
-const showPicker = ref(false)
 </script>

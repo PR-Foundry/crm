@@ -130,7 +130,7 @@
                 <div
                   class="text-p-sm text-ink-gray-5 max-sm:truncate max-sm:text-sm"
                 >
-                  {{ user.name }}
+                  {{ user.email }}
                 </div>
               </div>
             </div>
@@ -259,6 +259,7 @@ const usersList = computed(() => {
     .filter(
       (user) =>
         user.name?.includes(search.value) ||
+        user.email?.includes(search.value) ||
         user.full_name?.includes(search.value),
     )
     .filter((user) => {
@@ -315,7 +316,7 @@ function getDropdownOptions(user) {
 function updateRole(user, newRole) {
   if (user.role === newRole) return
 
-  call('crm.api.user.update_user_role', {
+  call('crm.api.team.update_user_role', {
     user: user.name,
     new_role: newRole,
   })
@@ -334,7 +335,7 @@ function updateRole(user, newRole) {
 }
 
 function removeUser(user) {
-  call('crm.api.user.remove_crm_roles_from_user', {
+  call('crm.api.team.remove_crm_roles_from_user', {
     user: user.name,
   })
     .then(() => {

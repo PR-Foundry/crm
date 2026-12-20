@@ -1,15 +1,44 @@
 import { usersStore } from '@/stores/users'
-import { dayjs, dayjsLocal, createListResource, getConfig } from 'frappe-ui'
+import {
+  dayjs,
+  dayjsLocal,
+  createListResource,
+  frappeRequest,
+  getConfig,
+} from 'frappe-ui'
 import { sameArrayContents } from '@/utils'
 import { computed, ref } from 'vue'
 import { allTimeSlots } from '@/components/Calendar/utils'
 import { createDialog } from '@/utils/dialogs'
 
 // Lists events the usual way, plus ones linked to a lead or deal you can read,
-// so a teammate's meeting on a lead shows on that lead (see crm/api/event.py)
-export const EVENT_LIST_URL = 'crm.api.event.get_event_list'
-// the server's cap (MAX_EVENT_ROWS in crm/api/event.py)
+// so a teammate's meeting on a lead shows on that lead (see crm/api/activity/event.py)
+export const EVENT_LIST_URL = 'crm.api.activity.get_events'
+// the server's cap (MAX_EVENT_ROWS in crm/api/activity/event.py)
 const MAX_EVENT_ROWS = 2000
+
+/** Or-filters for the events these users own or take part in. */
+export function eventOrFiltersFor(userIds) {
+  const { getUser } = usersStore()
+  // owner is a User ID, participants are listed by email. A user the store has
+  // not loaded yet has no email: leave it out, as participant email '' would
+  // match other people's events
+  const emails = userIds.map((id) => getUser(id).email).filter(Boolean)
+  const filters = [['owner', 'in', userIds]]
+  if (emails.length) {
+    filters.push(['Event Participants', 'email', 'in', emails])
+  }
+  return filters
+}
+
+// one event with its participants and reminders, under the same rule as the list
+export function getCrmEvent(name) {
+  return frappeRequest({
+    url: '/api/method/crm.api.activity.get_event',
+    method: 'GET',
+    params: { name },
+  })
+}
 
 // Event times are saved in the system timezone and shown in the user's, as tasks
 // are. An all-day event holds only its day, so it isn't shifted.
@@ -360,11 +389,16 @@ export function parseEventDoc(doc) {
 
 // A meeting booked from a booking page emails its guest when it's moved or
 // deleted (crm.api.booking.sync_booking_from_event), so the CRM says so first.
-// `booking` is { guest, startsOn, endsOn } as the meeting was loaded.
+// `booking` is { guest, startsOn, endsOn } as the meeting was loaded; guest is
+// null when the user can't read the booking itself.
 
 export function bookingOf(doc) {
-  return doc?.booking_guest
-    ? { guest: doc.booking_guest, startsOn: doc.starts_on, endsOn: doc.ends_on }
+  return doc?.is_booking || doc?.booking_guest
+    ? {
+        guest: doc.booking_guest || null,
+        startsOn: doc.starts_on,
+        endsOn: doc.ends_on,
+      }
     : null
 }
 
@@ -383,10 +417,14 @@ export function confirmBookingMove(booking, onConfirm, onCancel = () => {}) {
   let confirmed = false
   createDialog({
     title: __('Move this meeting?'),
-    message: __(
-      '{0} booked this time from a booking page and will get an email with the new time.',
-      [booking.guest],
-    ),
+    message: booking.guest
+      ? __(
+          '{0} booked this time from a booking page and will get an email with the new time.',
+          [booking.guest],
+        )
+      : __(
+          'A guest booked this time from a booking page and will get an email with the new time.',
+        ),
     actions: [
       {
         label: __('Move and email'),
@@ -403,10 +441,13 @@ export function confirmBookingMove(booking, onConfirm, onCancel = () => {}) {
 }
 
 export function deleteEventMessage(booking) {
-  return booking
+  if (!booking) return __('Are you sure you want to delete this event?')
+  return booking.guest
     ? __(
         'This cancels the booking, and {0} will get an email saying the meeting is cancelled.',
         [booking.guest],
       )
-    : __('Are you sure you want to delete this event?')
+    : __(
+        'This cancels the booking, and its guest will get an email saying the meeting is cancelled.',
+      )
 }

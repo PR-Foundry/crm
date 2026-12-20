@@ -43,7 +43,11 @@
     </div>
 
     <!-- Event Details -->
-    <div v-if="mode == 'details'" class="flex flex-col flex-1 overflow-y-auto">
+    <ScrollArea
+      v-if="mode == 'details'"
+      class="min-h-0 flex-1"
+      viewportClass="[&>div]:flex [&>div]:flex-col"
+    >
       <div
         class="flex items-start gap-2 px-4.5 py-3 pb-0"
         @dblclick="editDetails"
@@ -301,10 +305,14 @@
           </div>
         </div>
       </template>
-    </div>
+    </ScrollArea>
 
     <!-- Event new, duplicate & edit -->
-    <div v-else class="flex flex-col flex-1 overflow-y-auto">
+    <ScrollArea
+      v-else
+      class="min-h-0 flex-1"
+      viewportClass="[&>div]:flex [&>div]:flex-col"
+    >
       <div class="flex gap-2 items-center px-4.5 py-3">
         <Dropdown class="ml-1" :options="colors">
           <div
@@ -534,7 +542,7 @@
         </div>
       </CollapsibleSection>
       <div class="my-2.5 border-t border-outline-gray-1" />
-    </div>
+    </ScrollArea>
 
     <div v-if="mode != 'details'" class="px-4.5 py-3">
       <ErrorMessage class="my-2" :message="error" />
@@ -606,6 +614,7 @@ import ShortcutTooltip from '@/components/ShortcutTooltip.vue'
 import RichTextField from '@/components/RichTextField.vue'
 import { globalStore } from '@/stores/global'
 import { sessionStore } from '@/stores/session'
+import { usersStore } from '@/stores/users'
 import { validateEmail, deepClone, sanitizeHTML, getFormat } from '@/utils'
 import {
   normalizeParticipants,
@@ -614,8 +623,10 @@ import {
   validateTimeRange,
   parseEventDoc,
   spanFrom,
+  getCrmEvent,
 } from '@/composables/event'
 import { useKeyboardShortcuts } from '@/composables/useKeyboardShortcuts'
+import { SHORTCUTS, matchesShortcut } from '@/utils/shortcuts'
 import {
   TextInput,
   Switch,
@@ -628,6 +639,7 @@ import {
   TabButtons,
   toast,
   call,
+  ScrollArea,
 } from 'frappe-ui'
 import {
   CalendarColorMap as colorMap,
@@ -653,6 +665,7 @@ const emit = defineEmits([
 const router = useRouter()
 const { $dialog } = globalStore()
 const { user } = sessionStore()
+const { getUser } = usersStore()
 
 const show = defineModel({ type: Boolean })
 const event = defineModel('event', { type: Object, default: () => ({}) })
@@ -722,7 +735,11 @@ const title = computed(() => {
 })
 
 const currentAttendee = computed(() => {
-  return _event.value?.event_participants?.find((p) => p.email === user)
+  // your email is empty until the users store loads it; never match a blank one
+  const email = getUser(user).email
+  return _event.value?.event_participants?.find(
+    (p) => email && p.email === email,
+  )
 })
 
 const attending = computed({
@@ -789,9 +806,7 @@ function showEvent(doc) {
 // lead or deal that Frappe hides
 async function showFromCrm(fallback) {
   const id = event.value.id
-  const data = await call('crm.api.event.get_event', { name: id }).catch(
-    () => null,
-  )
+  const data = await getCrmEvent(id).catch(() => null)
   if (event.value.id !== id) return
   if (data || fallback) showEvent(data || fallback)
 }
@@ -1131,10 +1146,7 @@ useKeyboardShortcuts({
     {
       match: (e) =>
         ['details', 'edit'].includes(props.mode) &&
-        (e.metaKey || e.ctrlKey) &&
-        !e.shiftKey &&
-        !e.altKey &&
-        e.key.toLowerCase() === 'd',
+        matchesShortcut(e, SHORTCUTS.duplicateEvent),
       action: () => duplicateEvent(),
     },
   ],

@@ -1,20 +1,26 @@
 <!--
-  The composer band at the foot of Activity and Emails: the pill, or the open
+  The composer band at the foot of Activity, Emails and Comments: the pill, or the open
   email or comment writer docked in its place. The email writer is
   @framework/ui's, docked through RecordEmailDock. A popped-out writer floats
   over the page until the record closes, on any tab.
 -->
 <template>
+  <!-- hidden, not removed, so its height is known before Activity or Emails opens -->
   <div
-    v-show="shown"
     ref="band"
     class="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex max-h-[calc(100%-4.5rem)] flex-col"
+    :class="{ invisible: !shown }"
     data-record-composer
+    @keydown.esc.capture="onEscape"
   >
     <!-- docked, a tall writer scrolls inside the band rather than cover the tabs;
-         a pill reaches 10px out so its avatar sits on the feed's icon line -->
+         in the feed's column a pill reaches 10px out so its avatar sits on the feed's icon line -->
     <div
-      class="mx-auto flex min-h-0 w-full max-w-3xl flex-col px-5 [&_[data-composer-pill]]:-ml-2.5 [&_[data-email-pill]]:-ml-2.5"
+      class="flex min-h-0 w-full flex-col px-5"
+      :class="
+        !fullWidth &&
+        'mx-auto max-w-3xl [&_[data-composer-pill]]:-ml-2.5 [&_[data-email-pill]]:-ml-2.5'
+      "
     >
       <RecordEmailDock
         v-if="canEmail"
@@ -23,14 +29,12 @@
         :name="doc.name"
       >
         <!-- the minimized email's pill keeps the comment button of CRM's pill -->
-        <template #pill-actions>
+        <template v-if="canComment" #pill-actions>
           <Button
-            icon="lucide-message-square"
-            variant="ghost"
+            iconLeft="lucide-message-square"
             size="sm"
             class="shrink-0"
-            :label="__('Add a comment')"
-            :tooltip="__('Add a comment')"
+            :label="__('Comment')"
             @click="open('comment')"
           />
         </template>
@@ -59,7 +63,7 @@
           </div>
           <div class="flex items-center gap-2 px-4 pb-1.5 pt-3">
             <Avatar
-              :label="sender.full_name || sender.name"
+              :label="sender.full_name || sender.email"
               :image="sender.user_image"
               size="md"
             />
@@ -107,7 +111,8 @@
         v-if="isPillShown"
         class="pointer-events-auto"
         :title="title"
-        :canEmail="canEmail"
+        :canEmail="canEmail && !commentOnly"
+        :canComment="canComment"
         :draft="draft"
         :draftText="draftText"
         @open="open"
@@ -137,6 +142,12 @@ const props = defineProps({
   doctype: { type: String, required: true },
   title: { type: String, required: true },
   canEmail: { type: Boolean, default: false },
+  /** On the Comments tab the pill adds a comment, not an email. */
+  commentOnly: { type: Boolean, default: false },
+  /** Beside Reply the pills offer Comment; the Inbox replies to customers only. */
+  canComment: { type: Boolean, default: true },
+  /** The band spans its pane on the pane's own lane, as the Inbox's; else the feed's centered column. */
+  fullWidth: { type: Boolean, default: false },
   /** The band shows on the tabs that hold the feed. */
   shown: { type: Boolean, default: false },
 })
@@ -170,11 +181,13 @@ const isCommentDocked = computed(() => isCommentOpen.value && isDocked.value)
 const isPillShown = computed(
   () => !isEmailDocked.value && !isCommentDocked.value,
 )
-// the draft that waits behind the pill: the email's first, as before
+// the draft that waits behind the pill: the email's first, as before; a
+// comment draft from the record page stays stored but out of a Comment-less pill
 const draft = computed(() => {
   if (!isEmailOpen.value && hasEmailDraft(props.doctype, doc.value.name))
     return 'email'
-  return !isCommentOpen.value && area.value?.hasDraft ? 'comment' : null
+  const hasCommentDraft = !isCommentOpen.value && area.value?.hasDraft
+  return props.canComment && hasCommentDraft ? 'comment' : null
 })
 const draftText = computed(() =>
   draft.value === 'email'
@@ -196,7 +209,7 @@ const { height } = useElementSize(useTemplateRef('band'), undefined, {
   box: 'border-box',
 })
 watch(
-  () => (props.shown ? height.value : 0),
+  height,
   (pixels) => (inset.value = pixels ? Math.round(pixels) + INSET_GAP : 0),
   { immediate: true },
 )
@@ -214,7 +227,23 @@ function open(kind, to) {
   }
 }
 
-defineExpose({ open })
+// Esc puts the docked writer away and gives the page its keys back; the draft
+// stays behind the pill. An editor popup (mentions, emoji) closes first; the
+// editor marks every Esc handled, so the check runs before it.
+function onEscape(event) {
+  if (document.querySelector('[data-editor-floating]')) return
+  if (isCommentOpen.value) area.value.collapse()
+  else if (isEmailOpen.value) closeEmail()
+  else return
+  event.preventDefault()
+  document.activeElement?.blur()
+}
+
+defineExpose({
+  open,
+  // an email or a comment is being written: Esc does not leave the record
+  isWriting: computed(() => isCommentOpen.value || isEmailOpen.value),
+})
 </script>
 
 <style>

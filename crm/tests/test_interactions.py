@@ -2,9 +2,9 @@ from unittest.mock import patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
-from frappe.utils import add_to_date, get_datetime
+from frappe.utils import add_to_date, extract_email_id, get_datetime
 
-from crm.api.interactions import record
+from crm.api.activity.interactions import record
 from crm.patches.v1_0.backfill_interaction_timestamps import execute as backfill
 from crm.patches.v1_0.backfill_whatsapp_interaction_timestamps import execute as backfill_whatsapp
 from crm.tests import requires_whatsapp
@@ -119,8 +119,63 @@ class TestEmailInteractions(IntegrationTestCase):
 		make_communication("ToDo", todo.name, "Received", at(0))
 		self.assertIsNone(self.state().last_inbound_at)
 
+	def test_email_sent_by_a_flow_goes_out_from_the_senders_email(self):
+		from frappe.core.doctype.user.test_user import test_user
 
-@requires_whatsapp
+		from crm.automation.actions import SendEmailToRecord
+
+		frappe.db.set_value("CRM Lead", self.lead, "email", "customer@example.com")
+		with (
+			test_user(roles=["Sales User"], generated_id=True) as sender,
+			patch("frappe.core.doctype.communication.email.make") as make,
+		):
+			# a flow sends only as the user it runs for
+			frappe.set_user(sender.name)
+			self.addCleanup(frappe.set_user, "Administrator")
+			result = SendEmailToRecord().execute(
+				frappe.get_doc("CRM Lead", self.lead), {"subject": "Thanks", "sender": sender.name}, {}
+			)
+
+		self.assertEqual(extract_email_id(make.call_args.kwargs["sender"]), sender.email)
+		self.assertEqual(result["sender"], sender.email)
+
+	def test_email_sent_by_a_flow_as_administrator_goes_out_from_the_outgoing_account(self):
+		from crm.automation.actions import SendEmailToRecord
+
+		frappe.db.set_value("CRM Lead", self.lead, "email", "customer@example.com")
+		with patch("frappe.core.doctype.communication.email.make") as make:
+			SendEmailToRecord().execute(
+				frappe.get_doc("CRM Lead", self.lead), {"subject": "Thanks", "sender": "Administrator"}, {}
+			)
+
+		self.assertEqual(make.call_args.kwargs["sender"], "Administrator")
+
+	def test_flow_notification_names_users_by_email(self):
+		from frappe.core.doctype.user.test_user import test_user
+
+		from crm.automation.actions import SendCRMNotification
+
+		lead = frappe.get_doc("CRM Lead", self.lead)
+		with test_user(roles=["Sales User"], generated_id=True) as user:
+			detail = SendCRMNotification().execute(
+				lead, {"recipients": [user.name, "Administrator"], "notification_text": "Hi"}, {}
+			)
+
+		self.assertEqual(detail, f"Notified {user.email}, Administrator")
+
+	def test_reply_alert_finds_the_sender_by_email(self):
+		from frappe.core.doctype.user.test_user import test_user
+
+		from crm.utils import _email_reply
+
+		with test_user(roles=["Sales User"], generated_id=True) as user:
+			email = frappe.get_doc(
+				doctype="Communication", subject="Hi", sender=f"Someone <{user.email.upper()}>"
+			)
+
+			self.assertEqual(_email_reply(email).sender_user, user.name)
+
+
 class TestWhatsAppInteractions(IntegrationTestCase):
 	def setUp(self):
 		self.lead = make_lead()
@@ -229,7 +284,9 @@ def make_deal(lead: str) -> str:
 	return deal.insert().name
 
 
-def make_communication(doctype, name, sent_or_received, date, communication_type="Communication"):
+def make_communication(
+	doctype, name, sent_or_received, date, communication_type="Communication", sender_full_name=None
+):
 	return frappe.get_doc(
 		{
 			"doctype": "Communication",
@@ -240,6 +297,7 @@ def make_communication(doctype, name, sent_or_received, date, communication_type
 			"subject": "Interactions",
 			"content": "Hello",
 			"sender": "customer@example.com",
+			"sender_full_name": sender_full_name,
 			"reference_doctype": doctype,
 			"reference_name": name,
 		}
@@ -252,7 +310,9 @@ def get_state(doctype: str, name: str):
 	)
 
 
-def make_whatsapp_message(lead: str, direction: str, received_at, reaction=None, submit=True, timestamp=None):
+def make_whatsapp_message(
+	lead: str, direction: str, received_at, reaction=None, submit=True, timestamp=None, recipient=None
+):
 	message = frappe.get_doc(
 		{
 			"doctype": "WA Message",
@@ -263,7 +323,7 @@ def make_whatsapp_message(lead: str, direction: str, received_at, reaction=None,
 			"timestamp": timestamp or received_at,
 			"reference_doctype": "CRM Lead",
 			"reference_docname": lead,
-			**make_whatsapp_recipient(),
+			**(recipient or make_whatsapp_recipient()),
 		}
 	)
 	message.flags.ignore_permissions = True
@@ -277,6 +337,7 @@ def make_whatsapp_recipient() -> dict:
 		{
 			"doctype": "WA Account",
 			"account_name": f"_Test Interactions {frappe.generate_hash(length=5)}",
+			"app": "crm",
 			"status": "Active",
 			"phone_id": frappe.generate_hash(length=8),
 		}

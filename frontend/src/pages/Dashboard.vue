@@ -87,10 +87,10 @@
         v-if="isAdmin() || isManager()"
         class="form-control w-48"
         variant="outline"
-        :value="filters.user && getUser(filters.user).full_name"
+        :value="filters.user"
         doctype="User"
         :filters="{
-          name: ['in', users.data.crmUsers?.map((u) => u.name)],
+          name: ['in', pickableUsers],
           ignore_user_type: 1,
         }"
         :placeholder="__('Sales User')"
@@ -109,7 +109,7 @@
           <UserAvatar class="mr-2" :user="option.value" size="sm" />
         </template>
         <template #item-label="{ option }">
-          <Tooltip :text="option.value">
+          <Tooltip :text="getUser(option.value).email || option.value">
             <div class="cursor-pointer text-ink-gray-9">
               {{ getUser(option.value).full_name }}
             </div>
@@ -118,14 +118,14 @@
       </Link>
     </div>
 
-    <div class="w-full overflow-y-scroll">
+    <ScrollArea class="min-h-0 w-full flex-1">
       <DashboardGrid
         v-if="!dashboardItems.loading && dashboardItems.data"
         v-model="dashboardItems.data"
         class="pt-1"
         :editing="editing"
       />
-    </div>
+    </ScrollArea>
   </div>
   <AddChartModal
     v-if="showAddChartModal"
@@ -147,6 +147,7 @@ import UserAvatar from '@/components/UserAvatar.vue'
 import ViewBreadcrumbs from '@/components/ViewBreadcrumbs.vue'
 import LayoutHeader from '@/components/LayoutHeader.vue'
 import Link from '@/components/Controls/Link.vue'
+import { withoutEmpty } from '@/composables/homeWidget'
 import { providePhonePickers } from '@/composables/phone'
 import { usersStore } from '@/stores/users'
 import { getSettings } from '@/stores/settings'
@@ -162,6 +163,7 @@ import {
   createResource,
   DateRangePicker,
   Tooltip,
+  ScrollArea,
 } from 'frappe-ui'
 import { ref, reactive, computed, provide } from 'vue'
 
@@ -183,6 +185,18 @@ const showAddChartModal = ref(false)
 const filters = reactive({
   period: getLastXDays(),
   user: null,
+})
+
+// with the sales hierarchy on, a manager picks only from their own team
+const dashboardUsers = createResource({
+  url: 'crm.api.dashboard.ui.get_dashboard_users',
+  method: 'GET',
+  auto: true,
+})
+
+const pickableUsers = computed(() => {
+  if (!dashboardUsers.fetched) return []
+  return dashboardUsers.data ?? users.data.crmUsers?.map((u) => u.name) ?? []
 })
 
 const fromDate = computed(() => {
@@ -256,13 +270,14 @@ const options = computed(() => [
 ])
 
 const dashboardItems = createResource({
-  url: 'crm.api.dashboard.get_dashboard',
+  url: 'crm.api.dashboard.ui.get_dashboard',
+  method: 'GET',
   makeParams() {
-    return {
+    return withoutEmpty({
       from_date: fromDate.value,
       to_date: toDate.value,
       user: filters.user,
-    }
+    })
   },
   auto: !isInsightsInstalled,
 })
@@ -314,7 +329,7 @@ function save() {
 
 function resetToDefault() {
   createResource({
-    url: 'crm.api.dashboard.reset_to_default',
+    url: 'crm.api.dashboard.ui.reset_to_default',
     auto: true,
     onSuccess: () => {
       dashboardItems.reload()

@@ -1,0 +1,618 @@
+import { call, createResource, getCachedResource, toast } from 'frappe-ui'
+import { computed, reactive, ref, watch } from 'vue'
+import { SECTIONS, getNextPieceKey, getPiece, isSectionDone } from './steps'
+import { getBoard, getSavedChips, getSavedStages } from './pieces/stages'
+
+/*
+ * Flow plays a save in the live preview before its result line comes in (ms
+ * from the start): its cursor presses, the change comes in, the changed part
+ * glows; then the status line says Done and the line lands.
+ */
+export const APPLY_TIMES = {
+  press: 600,
+  applied: 720,
+  glow: 1450,
+  done: 1500,
+  after: 700,
+}
+
+/*
+ * The Flow-led setup's state: the transcript, the open piece and the step
+ * statuses. CRM drives the steps; the server keeps the statuses. Pieces save
+ * through CRM APIs, then call `finishPiece`. FlowSetup.vue makes one with
+ * `createFlowSetup` and provides it as 'flowSetup'. `onWelcome` shows the
+ * welcome again; `hasSampleData` is true while guided Setup's demo data is in the CRM.
+ */
+export function createFlowSetup({
+  onGuided,
+  onWelcome = () => {},
+  hasSampleData = ref(false),
+}) {
+  const status = createResource({
+    url: 'crm.api.setup.get_setup_status',
+    method: 'GET',
+    cache: STATUS_CACHE,
+    auto: true,
+  })
+
+  const state = reactive({
+    // loading, welcome, then chat
+    phase: 'loading',
+    started: false,
+    messages: [],
+    // { key, change, resume, prefill, path }
+    open: null,
+    // branches picked by Channels that open next
+    queue: [],
+    steps: {},
+    // steps still to do (server rule, `setup_left`): Ready's "Still to do" and Home's line
+    left: [],
+    busy: false,
+    typing: false,
+    // Flow cannot reach the AI: retry, or guided Setup at the next undone step
+    down: false,
+    // Flow failed on this typed message; Try again sends it again
+    failed: null,
+    // the failure may pass (rate limit, unknown): Try again comes before guided Setup
+    retryFirst: false,
+    // guided Setup took over; it happens once
+    handedOver: false,
+    // how many leads the CRM holds, for the Leads row; Ready loads it
+    leadCount: null,
+    // setup is complete and FlowSetup.vue is opening the CRM
+    opening: false,
+    // { piece, label, done }: Flow plays a save in the live preview (`sayDone`)
+    working: null,
+  })
+
+  // Pieces write drafts here; the preview only reads it (shape: crm#4295).
+  const setupPreview = reactive({
+    brand: { name: '', logo: '', favicon: '' },
+    channels: [],
+    leads: [],
+    form: { title: '', fields: [] },
+    invites: [],
+    owners: { mode: '', users: [] },
+    // the deal stages piece's draft: open stages in order, as { label, color }
+    stages: [],
+    region: 'website',
+  })
+
+  // statuses this page saved: a cached or in-flight GET cannot undo them
+  const saved = {}
+  let leadsAsked = false
+
+  // reopened from Home's setup line after "Open your CRM": no welcome or guided Setup to go to
+  const isCompleted = computed(() => Boolean(status.data?.setup_completed))
+
+  const openSection = computed(() =>
+    state.open ? getPiece(state.open.key).section : null,
+  )
+
+  /* Every piece of the section has a status, and none is queued or open for the first time. */
+  function isDone(section) {
+    if (!isSectionDone(section, state.steps)) return false
+    const waiting = [
+      ...state.queue,
+      state.open?.change ? null : state.open?.key,
+    ]
+    return !waiting.some((key) => key && getPiece(key).section === section)
+  }
+
+  let lastId = 0
+  function add(kind, text, section) {
+    state.messages.push({ id: ++lastId, kind, text, section })
+  }
+
+  function openPiece(key, { lines, change = false, resume = null } = {}) {
+    const section = getPiece(key).section
+    for (const text of lines ?? getPiece(key).ask()) add('flow', text, section)
+    state.open = { key, change, resume, prefill: null, path: null }
+    setupPreview.region = getPiece(key).region?.(state.steps) ?? key
+  }
+
+  /* After the welcome, or on a reload mid-setup: folded rows for what is done, then the next piece. */
+  function enterChat({ greet }) {
+    state.phase = 'chat'
+    for (const section of SECTIONS) {
+      const asked = state.steps[section.piece] !== NOT_ASKED
+      if (asked && isSectionDone(section.key, state.steps))
+        add('ok', '', section.key)
+    }
+    // back from a mailbox sign-in started from Change: the email piece takes the result
+    if (!greet && hasEmailSignIn() && state.steps.email) {
+      return openPiece('email', {
+        lines: [getPiece('email').change()],
+        change: true,
+        resume: getNextPieceKey(state.steps),
+      })
+    }
+    const next = getNextPieceKey(state.steps)
+    const first = greet
+      ? __(
+          "I'll set up your CRM with you. For each part I'll explain it in a line, then set it up.",
+        )
+      : __("Welcome back. Let's carry on where you left off.")
+    openPiece(next, { lines: [first, ...getPiece(next).ask()] })
+  }
+
+  async function startWithFlow() {
+    if (state.busy) return
+    state.busy = true
+    try {
+      await call('crm.api.setup.start_setup', { setup_mode: 'flow' })
+      state.started = true
+    } catch (error) {
+      console.error('Flow setup could not start', error)
+      state.down = true
+    } finally {
+      state.busy = false
+    }
+    // back from the welcome with steps done: carry on, as on a reload
+    enterChat({ greet: !hasServerSteps(state.steps) })
+  }
+
+  /* "Set up myself" and the AI-failure fallback. start_setup("guided") queues the demo data. */
+  async function setUpMyself() {
+    if (state.busy) return
+    state.busy = true
+    try {
+      await call('crm.api.setup.start_setup', { setup_mode: 'guided' })
+      handOver()
+    } catch (error) {
+      showError(error)
+    } finally {
+      state.busy = false
+    }
+  }
+
+  /* "Back to start": the welcome again; steps and saved records stay. */
+  async function backToStart() {
+    if (state.busy || state.opening) return
+    state.busy = true
+    try {
+      await reopenWelcome()
+      onWelcome()
+    } catch (error) {
+      showError(error)
+    } finally {
+      state.busy = false
+    }
+  }
+
+  /*
+   * A piece is saved or skipped. `steps` marks other steps too, such as the
+   * branches Channels did not pick; `queue` opens these pieces next. With
+   * `applying` (what Flow is doing, such as "Setting your brand"), the save
+   * plays in the live preview before the line comes in.
+   */
+  async function finishPiece(
+    key,
+    { line, status: pieceStatus = 'done', steps = {}, queue, applying } = {},
+  ) {
+    if (state.busy || state.open?.key !== key) return false
+    state.busy = true
+    try {
+      await saveSteps(key, pieceStatus, steps)
+    } catch (error) {
+      showError(error)
+      return false
+    } finally {
+      state.busy = false
+    }
+    const { change, resume } = state.open
+    setup.settle(key)
+    // reload under the play, so the preview's Draft badge reads fresh data when it ends
+    status.reload()
+    if (line) await sayDone(line, { applying })
+    if (queue)
+      state.queue = queue.filter((next) => state.steps[next] !== 'done')
+    else state.queue = state.queue.filter((next) => next !== key)
+    openAfter(change ? resume : null)
+    return true
+  }
+
+  /* A piece's own line in its step: the question it asked, what the user picked. */
+  function say(kind, text) {
+    add(kind, text, openSection.value)
+  }
+
+  /*
+   * A save's result line. `applying` plays the save in the live preview
+   * first, under that label; busy holds the chat still until the play ends.
+   */
+  async function sayDone(line, { applying } = {}) {
+    if (!applying) return say('ok', line)
+    state.busy = true
+    state.working = { piece: state.open?.key, label: applying, done: false }
+    const working = state.working
+    try {
+      await wait(APPLY_TIMES.done)
+      working.done = true
+      say('ok', line)
+      await wait(APPLY_TIMES.after)
+    } finally {
+      state.working = null
+      state.busy = false
+    }
+  }
+
+  function skipPiece(key, line) {
+    return finishPiece(key, { line, status: 'skipped' })
+  }
+
+  /* The piece's own status goes last: if an earlier one fails, the piece stays open. */
+  async function saveSteps(key, pieceStatus, extra) {
+    const statuses = [...Object.entries(extra), [key, pieceStatus]]
+    for (const [step, value] of statuses) {
+      if (step === 'ready') continue
+      if (getPiece(step)?.local) {
+        saveLocalStep(step, value)
+        saved[step] = value
+        state.steps = { ...state.steps, [step]: value }
+        continue
+      }
+      const result = await call('crm.api.setup.set_step', {
+        step,
+        status: value,
+      })
+      saved[step] = value
+      // the server keeps no local statuses: those stay as they are
+      state.steps = { ...getLocal(state.steps), ...result.setup_steps }
+      state.left = result?.setup_left ?? []
+    }
+  }
+
+  function openAfter(resume) {
+    const next = state.queue[0] ?? getNextPieceKey(state.steps)
+    if (resume && next === resume) {
+      return openPiece(next, { lines: [getPiece(next).back()] })
+    }
+    openPiece(next)
+  }
+
+  /* Ready's "Still to do": a piece put off opens at the bottom; Ready comes back after it. */
+  function openLeft(key) {
+    if (state.busy || state.open?.key !== 'ready') return
+    openPiece(key)
+  }
+
+  /* Change on a done step: its piece opens again at the bottom, prefilled by the piece itself. */
+  function startChange(pieceKey) {
+    const entry = getPiece(pieceKey)
+    const isOpen = state.open?.key === pieceKey
+    if (state.busy || !entry?.change || isOpen || !isDone(entry.section)) return
+    const resume = state.open?.change ? state.open.resume : state.open?.key
+    openPiece(pieceKey, { lines: [entry.change()], change: true, resume })
+  }
+
+  /* An extra piece from Ready's pills: it opens like a Change, so Cancel goes back to Ready. */
+  function openExtra(pieceKey) {
+    const entry = getPiece(pieceKey)
+    if (state.busy || !entry?.extra || state.open?.key === pieceKey) return
+    openPiece(pieceKey, { change: true, resume: state.open?.key ?? 'ready' })
+  }
+
+  /* `line` is what the user said: Keep it as it was, or Not now for an extra piece. */
+  function cancelChange(line = __('Keep it as it was')) {
+    if (!state.open?.change) return
+    setup.settle(state.open.key)
+    add('me', line, openSection.value)
+    openAfter(state.open.resume)
+  }
+
+  /* Typed text goes to Flow through the `answer` seam (setupAgent.js). */
+  async function send(text) {
+    if (!text || state.down || state.typing) return false
+    add('me', text, openSection.value)
+    await reply(text)
+    return true
+  }
+
+  // Flow's reply, then CRM's lines about it; a failure keeps the text for Try again
+  async function reply(text, again = false) {
+    Object.assign(state, { typing: true, failed: null })
+    try {
+      const { text: answer, lines = [] } =
+        (await setup.answer(text, {
+          step: state.open?.key,
+          preview: setupPreview,
+          again,
+        })) ?? {}
+      if (answer) say('answer', answer)
+      for (const line of lines) say('flow', line)
+      state.retryFirst = false
+    } catch (error) {
+      console.error('Flow could not answer', error)
+      fail(text, error, again)
+    } finally {
+      state.typing = false
+    }
+  }
+
+  // Flow down, or a second failure of the same message, shows the AI-failure state
+  function fail(text, error, again) {
+    state.failed = text
+    state.retryFirst = !error?.isDown && !again && Boolean(error?.kind)
+    state.down = !state.retryFirst
+  }
+
+  /*
+   * Flow drafts the open piece without a typed message: `request` goes to it as
+   * the user's turn and is not shown. Its reply shows (CRM's line when it has
+   * none); a failure only leaves the piece as it is. The piece stays open to edits while Flow drafts.
+   */
+  async function draftPiece(key, request) {
+    if (state.down || state.typing || state.open?.key !== key) return false
+    state.typing = true
+    try {
+      const { text, lines = [] } =
+        (await setup.answer(request, { step: key, preview: setupPreview })) ??
+        {}
+      if (state.open?.key !== key) return false
+      if (text) say('answer', text)
+      else if (lines.length) say('flow', lines[0])
+      return true
+    } catch (error) {
+      console.warn('Flow could not draft the piece', error)
+      return false
+    } finally {
+      state.typing = false
+    }
+  }
+
+  /* Flow fills the open piece from what the user typed (`fill_piece`). Another step stays shut. */
+  function fillPiece(key, values, path = null) {
+    if (state.open?.key !== key) return false
+    Object.assign(state.open, { prefill: values, path })
+    return true
+  }
+
+  /*
+   * A reload after a piece made leads: the preview's rows came from that piece
+   * and are gone, so it shows the CRM's newest leads instead. Asked once
+   * there are some: an inbox still syncing has none yet.
+   */
+  async function loadPreviewLeads() {
+    const madeLeads = LEAD_STEPS.some((step) => state.steps[step] === 'done')
+    if (leadsAsked || !madeLeads || setupPreview.leads.length) return
+    leadsAsked = true
+    try {
+      const leads = await call('frappe.client.get_list', {
+        doctype: 'CRM Lead',
+        fields: ['lead_name', 'organization', 'source', 'status', 'lead_owner'],
+        order_by: 'creation desc',
+        limit_page_length: PREVIEW_LEADS,
+      })
+      if (!leads.length) leadsAsked = false
+      // a piece that drew its own rows meanwhile keeps them
+      else if (!setupPreview.leads.length)
+        setupPreview.leads = leads.map(toPreviewLead)
+    } catch (error) {
+      console.error('Could not load the leads for the preview', error)
+    }
+  }
+
+  async function loadLeadCount() {
+    try {
+      state.leadCount = await call('frappe.client.get_count', {
+        doctype: 'CRM Lead',
+      })
+    } catch (error) {
+      console.error('Could not count leads', error)
+    }
+  }
+
+  /* "Open your CRM": setup is complete for the site, then FlowSetup.vue plays the move into the CRM. */
+  async function openCrm() {
+    if (state.busy || state.opening) return
+    state.busy = true
+    try {
+      const result = await call('crm.api.setup.complete_setup')
+      state.left = result?.setup_left ?? []
+    } catch (error) {
+      state.busy = false
+      return showError(error)
+    }
+    window.crm_setup_pending = false
+    // with steps left, Home's line can bring the setup chat back
+    window.flow_setup_eligible = state.left.length > 0
+    // busy stays on: no piece or Change runs while the CRM opens
+    state.opening = true
+  }
+
+  async function tryAgain() {
+    if (state.typing) return
+    if (state.failed) {
+      state.down = false
+      return reply(state.failed, true)
+    }
+    state.typing = true
+    try {
+      if (!state.started) {
+        await call('crm.api.setup.start_setup', { setup_mode: 'flow' })
+        state.started = true
+      }
+      state.down = !(await setup.retry())
+    } catch (error) {
+      console.error('Flow is still unreachable', error)
+    } finally {
+      state.typing = false
+    }
+  }
+
+  // The cached status draws the first frame; the fresh one can still move it on.
+  function load(data) {
+    if (!data) return
+    state.steps = {
+      ...data.setup_steps,
+      ...getLocalSteps(hasSampleData.value),
+      ...saved,
+    }
+    state.left = data.setup_left ?? []
+    seedPreview(setupPreview, data)
+    if (data.setup_mode === 'guided') return handOver()
+    loadPreviewLeads()
+    // a completed setup reopened from Home goes straight back to the chat, never the welcome
+    const inChat = data.setup_mode === 'flow' || data.setup_completed
+    if (inChat && state.phase !== 'chat') {
+      state.started = true
+      return enterChat({ greet: false })
+    }
+    if (state.phase === 'loading') state.phase = 'welcome'
+  }
+  watch(() => status.data, load, { immediate: true })
+  // Home reads it after "Finish later" or "Open your CRM", with no request of its own
+  watch(
+    () => state.left,
+    (left) => (window.flow_setup_left = left),
+  )
+  // demo data that lands after the chat opened (guided Setup queues it): ask after all
+  watch(hasSampleData, (has) => {
+    if (has && state.steps.sample_data === NOT_ASKED) {
+      const { sample_data, ...steps } = state.steps
+      state.steps = steps
+    }
+  })
+
+  function handOver() {
+    if (state.handedOver) return
+    state.handedOver = true
+    onGuided(getGuidedStep(state.steps))
+  }
+
+  const setup = {
+    status,
+    state,
+    setupPreview,
+    openSection,
+    isCompleted,
+    isDone,
+    startWithFlow,
+    setUpMyself,
+    backToStart,
+    finishPiece,
+    skipPiece,
+    say,
+    sayDone,
+    startChange,
+    openLeft,
+    openExtra,
+    cancelChange,
+    send,
+    draftPiece,
+    fillPiece,
+    loadLeadCount,
+    openCrm,
+    tryAgain,
+    // seams setupAgent.js fills: Flow's reply to typed text, Flow back after a failure,
+    // and how a piece Flow filled ended
+    answer: async () => null,
+    retry: async () => true,
+    settle: () => {},
+  }
+  return setup
+}
+
+// sample data the user was never asked about: there was none
+const NOT_ASKED = 'none'
+// pieces that make leads, and how many of them the preview shows after a reload
+const LEAD_STEPS = ['email', 'import']
+const PREVIEW_LEADS = 5
+const LOCAL_STEPS_KEY = 'crm-flow-setup-local-steps'
+
+const STATUS_CACHE = 'crm-flow-setup-status'
+
+/*
+ * Back to the welcome from guided Setup or the setup chat. The cached status
+ * takes the cleared mode at once, so the next Flow setup draws the welcome, not
+ * guided Setup or the chat; its own fetch then refreshes the rest.
+ */
+export async function reopenWelcome() {
+  const progress = await call('crm.api.setup.reopen_welcome')
+  getCachedResource(STATUS_CACHE)?.setData(
+    (data) => data && { ...data, ...progress },
+  )
+}
+
+/* Statuses kept in this browser (local pieces); sample data is asked only while it is there. */
+function getLocalSteps(hasSampleData) {
+  const steps = readLocalSteps()
+  if (!steps.sample_data && !hasSampleData) steps.sample_data = NOT_ASKED
+  return steps
+}
+
+function saveLocalStep(step, value) {
+  try {
+    const steps = { ...readLocalSteps(), [step]: value }
+    localStorage.setItem(LOCAL_STEPS_KEY, JSON.stringify(steps))
+  } catch (error) {
+    console.warn('Could not keep the setup answer', error)
+  }
+}
+
+function readLocalSteps() {
+  try {
+    return JSON.parse(localStorage.getItem(LOCAL_STEPS_KEY)) || {}
+  } catch {
+    return {}
+  }
+}
+
+function getLocal(steps) {
+  return Object.fromEntries(
+    Object.entries(steps).filter(([step]) => getPiece(step)?.local),
+  )
+}
+
+/* Steps the server stored: the chat after the welcome carries on from them. */
+function hasServerSteps(steps) {
+  return Object.keys(steps).some((step) => !getPiece(step)?.local)
+}
+
+function hasEmailSignIn() {
+  return new URLSearchParams(window.location.search).has('email_oauth')
+}
+
+/* Guided Setup's step to open: the first one the Flow path has not covered. */
+export function getGuidedStep(steps) {
+  if (window.needs_password_setup) return undefined
+  if (!steps.email) return 'connect_email'
+  if (!steps.import) return 'bring_leads'
+  return 'invite_team'
+}
+
+function seedPreview(preview, data) {
+  const brand = data.brand ?? {}
+  preview.brand.name ||= brand.brand_name ?? ''
+  preview.brand.logo ||= brand.brand_logo ?? ''
+  preview.brand.favicon ||= brand.favicon ?? ''
+  if (!preview.stages.length) {
+    const stages = getSavedStages(data)
+    preview.stages = getBoard(getSavedChips(stages.open), stages)
+  }
+  if (!preview.invites.length) {
+    preview.invites = (data.invitations ?? []).map((row) => ({
+      email: row.email,
+      role: row.role,
+    }))
+  }
+}
+
+function toPreviewLead(lead) {
+  return {
+    name: lead.lead_name,
+    organization: lead.organization,
+    source: lead.source,
+    status: lead.status,
+    owner: lead.lead_owner,
+  }
+}
+
+function wait(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function showError(error) {
+  toast.error(error?.messages?.[0] || __('Could not save. Try again.'))
+}

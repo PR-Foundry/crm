@@ -1,11 +1,13 @@
 import { removeCachedRows, updateCachedRows } from '@/data/listCache'
 import { getScript } from '@/data/script'
+import { forgetRecordBody } from '@/data/recordBodyData'
 import { getMeta } from '@/stores/meta'
 import { useAttachments } from '@/composables/useAttachments'
 import { runSequentially, parseAssignees, sanitizeText } from '@/utils'
 import { landOn } from '@/fieldKit/landing'
 import { findMissingRequired } from '@/utils/fieldTransforms'
 import { getWritableChanges } from '@/utils/recordPage'
+import { getDoctypeNoun } from '@/utils/doctypeRoutes'
 import {
   CONFIRM_RECIPIENT_CHANGE,
   confirmRecipientChange,
@@ -77,14 +79,71 @@ export async function deleteDocument(doctype, docname) {
   }
   expireDeletionMarker(doctype, docname)
   removeCachedRows(doctype, docname)
+  forgetRecordBody(doctype, docname)
+  const resource = documentsCache[doctype]?.[docname]
+  if (resource) resource.deleted = true
+}
+
+/**
+ * A deleted record is never fetched again. Frappe's doc_update for the delete
+ * would refetch it, fail, and empty its doc under the page or dialog still
+ * showing it, whose record script then reads a null doc.
+ */
+function skipFetchOnceDeleted(resource, doctype, docname) {
+  // a resource with no get fetch (a test's stand-in) never fetches
+  if (!resource.get?.fetch || resource.get.skipsDeleted) return
+  const fetch = resource.get.fetch
+  resource.get.fetch = (...args) =>
+    resource.deleted || isDocumentDeleted(doctype, docname)
+      ? Promise.resolve(resource.doc)
+      : fetch.apply(resource.get, args)
+  resource.get.skipsDeleted = true
+}
+
+// frappe-ui rethrows a failed load after its onError ran; a missing record's
+// load already says so (toast or error page), so it must not also surface as
+// an uncaught error. A test's stand-in may have no fetch, or one with no promise.
+function fetchQuietly(resource) {
+  if (!resource?.fetch) return
+  Promise.resolve(resource.fetch()).catch(() => {})
+}
+
+/** The record's values when a page of this tab has loaded it, else null. */
+export function getLoadedDocument(doctype, docname) {
+  return documentsCache[doctype]?.[docname]?.doc || null
+}
+
+/** Whether a record this tab has loaded holds changes not yet saved. */
+export function hasUnsavedDocuments() {
+  return Object.values(documentsCache).some((records) =>
+    Object.values(records).some((resource) => resource?.isDirty),
+  )
+}
+
+/**
+ * Drop a record from this tab's caches, so the next caller loads it afresh: a
+ * record opened again after its delete, or one whose load failed.
+ */
+export function forgetDocument(doctype, docname) {
+  // frappe-ui keeps the resource; useDocument fetches it again as it is made again
+  documentsCache[doctype][docname].deleted = false
+  for (const cache of [
+    documentsCache,
+    controllersCache,
+    assigneesCache,
+    permissionsCache,
+  ]) {
+    delete cache[doctype]?.[docname]
+  }
 }
 
 /**
  * `checkModified`: save through crm.api.record.update_record, which refuses a
- * save when the record changed after it was loaded. The refusal is kept on the
- * document as `conflict`. A document this call creates does not reload itself
- * on realtime updates, so unsaved edits are never replaced behind the user's
- * back; the caller reloads it when nothing is unsaved.
+ * save when a field it changes was saved by someone else after the record was
+ * loaded. The refusal is kept on the document as `conflict`. A document this
+ * call creates does not reload itself on realtime updates, so unsaved edits are
+ * never replaced behind the user's back; the caller reloads it when nothing is
+ * unsaved.
  *
  * `toastLoadErrors: false`: a record that is missing or not permitted raises
  * no toast, for a caller that shows its own error page.
@@ -95,8 +154,7 @@ export function useDocument(
   { checkModified = false, toastLoadErrors = true, ...resourceOverrides } = {},
 ) {
   if (typeof docname === 'number') docname = String(docname)
-  const { setupScript, scripts, hasNoScripts, hasNoPageScripts } =
-    getScript(doctype)
+  const { setupScript, scripts, hasNoScripts } = getScript(doctype)
   const meta = getMeta(doctype)
   const { trackOldFile, processPendingDeletions } = useAttachments(
     doctype,
@@ -105,6 +163,8 @@ export function useDocument(
 
   const vm = getCurrentInstance()?.proxy
   documentsCache[doctype] = documentsCache[doctype] || {}
+  if (docname && documentsCache[doctype][docname]?.deleted)
+    forgetDocument(doctype, docname)
 
   const error = ref('')
 
@@ -115,6 +175,8 @@ export function useDocument(
           realtime: Boolean(vm?.$socket) && !checkModified,
           doctype: doctype,
           name: docname,
+          // fetched below, where onError has already said what a failed load means
+          auto: false,
           onSuccess: async () => await setupFormScript(),
           onError: (err) => {
             // kept until it expires: the timeline checks it after this refetch
@@ -127,7 +189,8 @@ export function useDocument(
             error.value = err
             if (!toastLoadErrors) return
             if (err.exc_type === 'DoesNotExistError') {
-              toast.error(__(err.messages[0] || 'Document does not exist'))
+              // the server's message names the doctype and the record's ID
+              toast.error(__('{0} not found', [getDoctypeNoun(doctype)]))
             }
             if (err.exc_type === 'PermissionError') {
               toast.error(
@@ -139,7 +202,7 @@ export function useDocument(
             }
           },
           setValue: {
-            onSuccess: onSaved,
+            onSuccess: () => onSentSaved(documentsCache[doctype][docname]),
             onError: (err) => {
               if (isRecipientChangeRefusal(err)) {
                 resaveWithRecipientConfirmation(err)
@@ -175,6 +238,8 @@ export function useDocument(
         vm,
       )
       keepCachedDocClean(documentsCache[doctype][docname])
+      skipFetchOnceDeleted(documentsCache[doctype][docname], doctype, docname)
+      fetchQuietly(documentsCache[doctype][docname].get)
       if (!documentsCache[doctype][docname].fieldHtmlMap) {
         documentsCache[doctype][docname].fieldHtmlMap = {}
       }
@@ -217,14 +282,28 @@ export function useDocument(
     documentsCache[doctype][docname].checkModified = true
   }
 
-  function onSaved() {
+  // `changed`: the fieldnames the save wrote, which afterSave gets; a `quiet`
+  // save, as a Kanban drop's, shows no toast
+  function onSaved(changed, { quiet = false } = {}) {
     updateCachedRows(doctype, documentsCache[doctype][docname].doc)
-    triggerOnSave()
-    toast.success(__('Document updated successfully'))
+    triggerOnSave(changed)
+    if (!quiet) toast.success(__('Document updated successfully'))
     processPendingDeletions()
   }
 
-  async function saveWithModified({ onSuccess, onError } = {}) {
+  // a frappe-ui save or setValue succeeded; its onSuccess runs while it loads
+  function onSentSaved(resource) {
+    const sent = [
+      resource.save,
+      resource.setValue,
+      resource.setValueDebounced,
+    ].find((request) => request.loading)
+    const quiet = sent === resource.save && resource.save.submitOptions?.quiet
+    onSaved(Object.keys(sent?.params?.fieldname || {}), { quiet })
+  }
+
+  async function saveWithModified(options = {}, confirm = {}) {
+    const { onSuccess, onError, quiet } = options
     const resource = documentsCache[doctype][docname]
     const values = getWritableChanges(
       meta.doctypeMeta.value,
@@ -239,15 +318,26 @@ export function useDocument(
         doctype,
         name: docname,
         values,
-        modified: resource.originalDoc.modified,
+        original: Object.fromEntries(
+          Object.keys(values).map((field) => [
+            field,
+            resource.originalDoc[field] ?? null,
+          ]),
+        ),
+        ...confirm,
       })
       resource.conflict = null
       await resource.reload()
-      onSaved()
+      onSaved(Object.keys(values), { quiet })
       onSuccess?.(resource.doc)
       return resource.doc
     } catch (err) {
-      if (err.exc_type === 'TimestampMismatchError') {
+      if (isRecipientChangeRefusal(err)) {
+        if (await confirmRecipientChange(err)) {
+          return saveWithModified(options, CONFIRM_RECIPIENT_CHANGE)
+        }
+        restoreSavedValues(resource, Object.keys(values))
+      } else if (err.exc_type === 'TimestampMismatchError') {
         resource.conflict = { values }
       } else {
         triggerOnError(err)
@@ -283,7 +373,7 @@ export function useDocument(
         ...CONFIRM_RECIPIENT_CHANGE,
       })
       await resource.reload()
-      onSaved()
+      onSaved(Object.keys(failed.params.fieldname))
       failed.submitOptions?.onSuccess?.(saved)
     } catch (error) {
       toast.error(
@@ -308,13 +398,13 @@ export function useDocument(
       url: 'crm.api.record.get_assignees',
       method: 'GET',
       cache: `assignees:${doctype}:${docname}`,
-      auto: docname ? true : false,
       params: {
         doctype: doctype,
         name: docname,
       },
       transform: (data) => parseAssignees(data),
     })
+    if (docname) fetchQuietly(assigneesCache[doctype][docname])
   }
 
   permissionsCache[doctype] = permissionsCache[doctype] || {}
@@ -451,9 +541,9 @@ export function useDocument(
     await trigger(handler)
   }
 
-  async function triggerOnSave() {
+  async function triggerOnSave(changed = []) {
     const handler = async function () {
-      await (this.onSave?.() || this.on_save?.())
+      await (this.onSave?.(changed) || this.on_save?.(changed))
     }
     await trigger(handler)
   }
@@ -628,7 +718,6 @@ export function useDocument(
     permissions: permissionsCache[doctype][docname || ''],
     scripts,
     hasNoScripts,
-    hasNoPageScripts,
     error,
     getControllers,
     triggerOnLoad,

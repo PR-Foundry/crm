@@ -5,7 +5,8 @@ from urllib.parse import quote
 import frappe
 from frappe import _
 from frappe.desk.utils import slug
-from frappe.utils import get_url
+
+from crm.utils.site_url import get_site_url
 
 DOCTYPE_SLUGS_CACHE_KEY = "crm:doctype_slugs"
 
@@ -20,6 +21,9 @@ BUILT_IN_PAGE_DOCTYPES = tuple(BUILT_IN_PAGES)
 # built-in pages that render the generic pages under their old route names; they take the
 # generic pages' list defaults. The frontend's BUILT_IN_PAGES comment names the same doctypes.
 MOVED_PAGE_DOCTYPES = ("CRM Organization", "Contact")
+# built-in pages whose record opens the generic record page; CRM Lead and CRM Deal keep their
+# own list pages
+GENERIC_RECORD_PAGE_DOCTYPES = (*MOVED_PAGE_DOCTYPES, "CRM Lead", "CRM Deal")
 
 
 def get_url_to_page(doctype: str, name: str | None = None) -> str | None:
@@ -40,7 +44,7 @@ def get_url_to_page(doctype: str, name: str | None = None) -> str | None:
 		list_path = form_path = f"app/{doctype_slug}" if doctype_slug in PAGE_WORDS else doctype_slug
 
 	path = f"{form_path}/{quote(str(name), safe='')}" if name and form_path else list_path
-	return get_url(f"/crm/{path}")
+	return get_site_url(f"/crm/{path}")
 
 
 def has_hand_built_page(doctype: str) -> bool:

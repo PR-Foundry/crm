@@ -9,7 +9,11 @@
         icon-left="lucide-calendar-plus"
         @click="openBookingPages"
       />
-      <ShortcutTooltip :label="__('Create Event')" combo="Mod+E">
+      <ShortcutTooltip
+        :label="__('Create Event')"
+        :combo="getShortcutCombo(SHORTCUTS.create)"
+        :altCombos="[getShortcutCombo(SHORTCUTS.newEvent)]"
+      >
         <Button
           variant="solid"
           :label="__('Create')"
@@ -182,7 +186,8 @@ import { sessionStore } from '@/stores/session'
 import { usersStore } from '@/stores/users'
 import { globalStore } from '@/stores/global'
 import { getSettings } from '@/stores/settings'
-import { useKeyboardShortcuts } from '@/composables/useKeyboardShortcuts'
+import { useShortcut } from '@/composables/useKeyboardShortcuts'
+import { SHORTCUTS, getShortcutCombo } from '@/utils/shortcuts'
 import {
   createListResource,
   dayjs,
@@ -197,7 +202,7 @@ import {
   Calendar,
   CalendarActiveEvent as activeEvent,
 } from 'frappe-ui/experimental'
-import { onMounted, ref, computed, provide, nextTick } from 'vue'
+import { onMounted, ref, computed, provide, nextTick, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { openSettings } from '@/composables/settings'
 import {
@@ -208,6 +213,7 @@ import {
   deleteEventMessage,
   movesBooking,
   eventTime,
+  eventOrFiltersFor,
   toSystemTime,
 } from '@/composables/event'
 
@@ -241,7 +247,8 @@ const currentUser = ref(user)
 const TEAM = '__team__'
 
 const people = createResource({
-  url: 'crm.api.event.get_calendar_people',
+  url: 'crm.api.activity.ui.get_calendar_people',
+  method: 'GET',
   auto: true,
 })
 
@@ -256,6 +263,7 @@ const peopleOptions = computed(() => [
     items: (people.data || []).map((name) => ({
       label: getUser(name).full_name,
       value: name,
+      description: getUser(name).email,
     })),
   },
 ])
@@ -285,17 +293,23 @@ function buildEventFilters(range) {
 }
 
 function buildEventOrFilters() {
-  if (currentUser.value === TEAM) {
-    return [
-      ['owner', 'in', people.data],
-      ['Event Participants', 'email', 'in', people.data],
-    ]
-  }
-  return [
-    ['owner', '=', currentUser.value],
-    ['Event Participants', 'email', '=', currentUser.value],
-  ]
+  return eventOrFiltersFor(
+    currentUser.value === TEAM ? people.data || [] : [currentUser.value],
+  )
 }
+
+// emails come from the users store, which may load after the first fetch: fetch again
+// once they're known, or events you're only invited to stay hidden
+watch(
+  () => JSON.stringify(buildEventOrFilters()),
+  (orFilters) => {
+    // updateUser sets events.orFilters before this runs, so a switch skips here
+    if (!activeRangeKey.value || orFilters === JSON.stringify(events.orFilters))
+      return
+    events.update({ orFilters: buildEventOrFilters() })
+    events.reload()
+  },
+)
 
 const events = createListResource({
   doctype: 'Event',
@@ -497,7 +511,7 @@ function deleteEvent(eventID) {
         theme: 'red',
         onClick: (close) => {
           // Frappe lets only System Managers delete events; the CRM lets owners too
-          call('crm.api.event.delete_event', { name: eventID })
+          call('crm.api.activity.delete_event', { name: eventID })
             .then(() => {
               toast.success(__('Event deleted successfully'))
               events.reload()
@@ -561,25 +575,20 @@ onMounted(async () => {
   }
 })
 
-// Global shortcut: Cmd/Ctrl + E -> new event (when not already creating/editing)
-useKeyboardShortcuts({
-  shortcuts: [
-    {
-      match: (e) =>
-        (e.metaKey || e.ctrlKey) &&
-        !e.shiftKey &&
-        !e.altKey &&
-        e.key.toLowerCase() === 'e',
-      guard: () => !isCreateDisabled.value,
-      action: () =>
-        newEvent({
-          date: dayjsLocal().format('YYYY-MM-DD'),
-          time: dayjsLocal().format('HH:mm'),
-          isFullDay: false,
-        }),
-    },
-  ],
-})
+// Cmd/Ctrl + E or C: a new event now (when not already creating/editing)
+const newEventNow = () =>
+  newEvent({
+    date: dayjsLocal().format('YYYY-MM-DD'),
+    time: dayjsLocal().format('HH:mm'),
+    isFullDay: false,
+  })
+for (const shortcut of [SHORTCUTS.newEvent, SHORTCUTS.create]) {
+  useShortcut({
+    shortcut,
+    enabled: () => !isCreateDisabled.value,
+    action: newEventNow,
+  })
+}
 
 function showDetails(e, reloadEvent = false) {
   openEvent(e, 'details', reloadEvent)

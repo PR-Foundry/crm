@@ -896,9 +896,9 @@ const hostOptions = computed(() => {
   return (users.data?.crmUsers || [])
     .filter((u) => u.name !== 'Administrator' && !hosts.has(u.name))
     .map((u) => ({
-      label: u.full_name || u.name,
+      label: u.full_name || u.email || u.name,
       value: u.name,
-      description: u.name,
+      description: u.email || u.name,
       image: u.user_image,
     }))
 })
@@ -975,7 +975,9 @@ const me = getUser().name
 async function loadGoogleStatus() {
   const users = (doc.value?.hosts || []).map((h) => String(h.user))
   google.value = users.length
-    ? await call('crm.api.booking.google_status', { users }).catch(() => null)
+    ? await call('crm.api.settings.ui.google_status', { users }).catch(
+        () => null,
+      )
     : null
 }
 watch(() => doc.value?.hosts?.map((h) => h.user).join(), loadGoogleStatus, {

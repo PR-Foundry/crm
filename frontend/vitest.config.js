@@ -1,13 +1,17 @@
 import { defineConfig } from 'vitest/config'
 import vue from '@vitejs/plugin-vue'
+import vueJsx from '@vitejs/plugin-vue-jsx'
 import path from 'path'
 import {
   absentCodePackAliases,
   frameworkUIExportAliases,
 } from './framework-ui.js'
+import { appPages } from './app-pages.js'
 
 export default defineConfig({
-  plugins: [vue()],
+  // vueJsx: utils/dialogs.jsx draws createDialog's dialogs
+  // appPages([]): no other app's folder, so tests do not depend on the bench
+  plugins: [vue(), vueJsx(), appPages([])],
   test: {
     globals: true,
     environment: 'happy-dom',
@@ -45,6 +49,7 @@ export default defineConfig({
       'leaflet',
       'leaflet-draw',
       'leaflet.locatecontrol',
+      'jsbarcode',
       'vuedraggable',
       '@vue-flow/core',
       '@vue-flow/background',
@@ -74,6 +79,10 @@ export default defineConfig({
     ],
     alias: [
       { find: '@', replacement: path.resolve(import.meta.dirname, 'src') },
+      {
+        find: '@pages',
+        replacement: path.resolve(import.meta.dirname, '../crm/crm_pages'),
+      },
       ...absentCodePackAliases(),
       {
         find: /^~icons\/.*/,

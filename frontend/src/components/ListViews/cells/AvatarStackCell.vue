@@ -8,6 +8,7 @@
         :text="person.name"
       >
         <UserAvatar
+          :data-user="person.id"
           class="ring-2 ring-outline-base transition hover:!z-10 hover:scale-110"
           :style="{ zIndex: visible.length - index }"
           :user="person.id"
@@ -43,13 +44,14 @@ const props = defineProps({
   users: { type: Array, default: () => [] },
 })
 
-const { getUser } = usersStore()
+const { getUser, getUserLabel } = usersStore()
 
 const people = computed(() =>
-  props.users.map((id) => {
-    const user = getUser(id)
-    return { id, name: user?.full_name || id, image: user?.user_image }
-  }),
+  props.users.map((id) => ({
+    id,
+    name: getUserLabel(id),
+    image: getUser(id).user_image,
+  })),
 )
 const visible = computed(() => people.value.slice(0, MAX_AVATARS))
 const overflow = computed(() => Math.max(0, people.value.length - MAX_AVATARS))

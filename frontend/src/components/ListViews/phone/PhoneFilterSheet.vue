@@ -36,9 +36,9 @@
         :sheetTitle="condition.field?.label"
       />
       <component
-        :is="VALUE_CONTROLS[valueControl(condition).control]"
+        :is="VALUE_CONTROLS[controlOf(condition).control]"
         v-else
-        v-bind="valueControl(condition).props"
+        v-bind="controlOf(condition).props"
         v-model="condition.value"
         class="w-full"
       />
@@ -82,6 +82,7 @@
 <script setup>
 import SheetPicker from '@/components/Controls/SheetPicker.vue'
 import SheetDialog from '@/components/SheetDialog.vue'
+import { prefetchLinkTitles } from '@/data/linkTitles'
 import { getFilterableFields } from '@framework/ui/components/Filter'
 import {
   carryOver,
@@ -101,6 +102,8 @@ const props = defineProps({
 const open = defineModel('open', { type: Boolean, default: false })
 // the view's conditions, as the desktop Filter edits them
 const conditions = defineModel('conditions', { type: Array, default: () => [] })
+// saved Link values show their titles as soon as the sheet opens
+watch(conditions, prefetchLinkTitles, { immediate: true })
 
 const draft = ref([])
 watch(open, (isOpen) => {
@@ -144,13 +147,26 @@ function setOperator(index, operator) {
   }
 }
 
+// frappe without frappe/frappe#49194 gives no extraOptions: offer @me on a User link here
+// (the list query reads it as the session user); drop once CRM's frappe pin has it
+const CURRENT_USER = [{ label: '@me', value: '@me' }]
+
+function controlOf(condition) {
+  return valueControl(condition, { currentUserOption: true })
+}
+
 // a value picked from a list opens a sheet, like every picker on a phone
 function valuePicker(condition) {
-  const { control, props: controlProps } = valueControl(condition)
+  const { control, props: controlProps } = controlOf(condition)
   if (control === 'set' || control === 'timespan') {
     return { options: controlProps.options }
   }
-  if (control === 'link') return { doctype: condition.field.options }
+  if (control === 'link') {
+    const doctype = condition.field.options
+    const extraOptions =
+      controlProps.extraOptions ?? (doctype === 'User' ? CURRENT_USER : [])
+    return { doctype, extraOptions }
+  }
   if (control === 'select' && condition.field.fieldtype !== 'Check') {
     return { options: (condition.field.options || '').split('\n') }
   }

@@ -1,3 +1,5 @@
+import { getPageScriptSave } from './approvalSummary'
+
 const CONTEXT_PREFIX = /^Context: I am looking at [^\n]*\n\n/
 
 /** The question as the user typed it, without the record context the palette adds. */
@@ -24,6 +26,7 @@ export function foldFlowEvent(state, turn, event) {
         status: 'working',
         label: __('Working'),
         error: '',
+        errorKind: '',
         startedAt: event.ts || 0,
         approval: null,
       })
@@ -48,6 +51,8 @@ export function foldFlowEvent(state, turn, event) {
       state.label = toolLabel(event)
       break
     case 'approval_required':
+      turn.waiting ||= {}
+      for (const call of event.calls || []) turn.waiting[call.id] = call
       Object.assign(state, {
         status: 'needs_you',
         label: '',
@@ -56,9 +61,16 @@ export function foldFlowEvent(state, turn, event) {
       break
     case 'tool_result':
       dropAnsweredCall(state, event.tool_call_id)
+      readSavedPageScript(state, turn, event)
       break
     case 'run_error':
-      Object.assign(state, { status: 'error', error: event.message, label: '' })
+      // `kind` tells a provider that is down from one worth retrying
+      Object.assign(state, {
+        status: 'error',
+        error: event.message,
+        errorKind: event.kind || 'unknown',
+        label: '',
+      })
       break
     case 'run_ended':
       endRun(state, event)
@@ -80,8 +92,34 @@ function startLoggedTurn(state, turn, question) {
     keepEarlierTurn(state)
     state.question = question
   }
-  Object.assign(state, { answer: '', replies: [], rating: null })
+  Object.assign(state, {
+    answer: '',
+    replies: [],
+    rating: null,
+    savedPageScript: null,
+  })
   turn.partial = ''
+}
+
+// A page script the user approved and Flow saved: the page shows it after a reload, and
+// a Page scripts dialog that waits on the call takes the row.
+function readSavedPageScript(state, turn, event) {
+  const call = turn.waiting?.[event.tool_call_id]
+  if (!call) return
+  delete turn.waiting[event.tool_call_id]
+  const save = getPageScriptSave(call.args || call.arguments || {})
+  if (!save || event.is_error) return
+  try {
+    const result = JSON.parse(event.content).result
+    if (result?.saved)
+      state.savedPageScript = {
+        doctype: save.doctype,
+        callId: call.id,
+        rowName: result.name,
+      }
+  } catch {
+    // a result that is not JSON saved nothing we can tell
+  }
 }
 
 // Only the latest message shows: narration between tool calls gives way to the answer.

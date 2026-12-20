@@ -3,7 +3,7 @@
     <Button
       variant="ghost"
       icon="lucide-check"
-      :tooltip="__('Mark as done')"
+      :tooltip="items.done.label"
       :loading="saving"
       @click="markDone"
     />
@@ -13,7 +13,7 @@
           <Button
             variant="ghost"
             icon="lucide-calendar-sync"
-            :tooltip="__('Reschedule')"
+            :tooltip="items.reschedule.label"
           />
         </div>
       </template>
@@ -27,8 +27,9 @@
 </template>
 <script setup>
 import FollowUpDates from '@/components/FollowUp/FollowUpDates.vue'
-import { rescheduleFollowUp } from '@/composables/followUp'
-import { Popover, call, toast } from 'frappe-ui'
+import { afterMenuCloses } from '@/components/GenericRecord/customize/menuFocus'
+import { useFollowUpChange } from '@/composables/followUp'
+import { Popover } from 'frappe-ui'
 import { ref } from 'vue'
 
 const props = defineProps({
@@ -37,34 +38,31 @@ const props = defineProps({
 
 const emit = defineEmits(['change'])
 
-const saving = ref(false)
 const rescheduling = ref(false)
+const {
+  saving,
+  markDone: complete,
+  reschedule: moveDate,
+} = useFollowUpChange(() => emit('change'))
 
 function markDone() {
-  save(
-    call('frappe.client.set_value', {
-      doctype: 'CRM Task',
-      name: props.task.name,
-      fieldname: 'status',
-      value: 'Done',
-    }),
-  )
+  complete(props.task)
 }
+
+// the buttons' actions, which the Next step's right-click menu lists too
+const items = {
+  done: { label: __('Mark as done'), icon: 'lucide-check', onClick: markDone },
+  reschedule: {
+    label: __('Reschedule'),
+    icon: 'lucide-calendar-sync',
+    // a menu's item opens the dates once the menu has handed back the focus
+    onClick: () => afterMenuCloses(() => (rescheduling.value = true)),
+  },
+}
+defineExpose({ items: Object.values(items) })
 
 function reschedule(dueDate) {
-  save(rescheduleFollowUp(props.task, dueDate))
+  moveDate(props.task, dueDate)
   rescheduling.value = false
-}
-
-async function save(request) {
-  saving.value = true
-  try {
-    await request
-    emit('change')
-  } catch (error) {
-    toast.error(error.messages?.[0] || __('Could not update the follow-up'))
-  } finally {
-    saving.value = false
-  }
 }
 </script>

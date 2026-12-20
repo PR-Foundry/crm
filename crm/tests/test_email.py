@@ -4,24 +4,19 @@ from frappe.exceptions import FrappeTypeError
 from frappe.tests import IntegrationTestCase
 from frappe.utils import add_days, get_datetime, now_datetime
 
-from crm.api import MAX_UNSUBSCRIBED_CHECK, get_unsubscribed_emails
-from crm.api.email import cancel_scheduled_email, send_scheduled_email_now, stamp_send_time
+from crm.api.activity import (
+	MAX_UNSUBSCRIBED_CHECK,
+	cancel_scheduled_email,
+	get_unsubscribed_emails,
+	send_scheduled_email_now,
+)
+from crm.api.activity.email import stamp_send_time
+from crm.tests import make_default_outgoing_email_account
 
 
 class TestCancelScheduledEmail(IntegrationTestCase):
 	def setUp(self):
-		if not frappe.db.exists("Email Account", {"default_outgoing": 1}):
-			frappe.get_doc(
-				{
-					"doctype": "Email Account",
-					"email_account_name": "_Test Scheduled Send",
-					"email_id": "scheduled-send@example.com",
-					"enable_outgoing": 1,
-					"default_outgoing": 1,
-					"no_smtp_authentication": 1,
-					"smtp_server": "localhost",
-				}
-			).insert(ignore_permissions=True)
+		make_default_outgoing_email_account("_Test Scheduled Send", "scheduled-send@example.com")
 		self.lead = frappe.get_doc(
 			{"doctype": "CRM Lead", "first_name": "Scheduled", "email": "scheduled@example.com"}
 		).insert(ignore_permissions=True)
@@ -29,6 +24,12 @@ class TestCancelScheduledEmail(IntegrationTestCase):
 	def tearDown(self):
 		frappe.set_user("Administrator")
 		frappe.db.rollback()
+
+	def send_now(self, name):
+		"""Send without committing: EmailQueue.send() commits, but a muted send returns first"""
+		self.addCleanup(setattr, frappe.flags, "mute_emails", frappe.flags.mute_emails)
+		frappe.flags.mute_emails = True
+		send_scheduled_email_now(name)
 
 	def schedule(self):
 		return make(
@@ -130,7 +131,7 @@ class TestCancelScheduledEmail(IntegrationTestCase):
 	def test_send_now_clears_schedule(self):
 		name = self.schedule()
 
-		send_scheduled_email_now(name)
+		self.send_now(name)
 
 		self.assertIsNone(frappe.db.get_value("Communication", name, "send_after"))
 		self.assertNotEqual(frappe.db.get_value("Communication", name, "delivery_status"), "Scheduled")
@@ -140,7 +141,7 @@ class TestCancelScheduledEmail(IntegrationTestCase):
 		name = self.schedule()
 		frappe.db.set_value("Communication", name, "communication_date", "2026-01-01 10:00:00")
 
-		send_scheduled_email_now(name)
+		self.send_now(name)
 
 		self.assertGreater(
 			frappe.db.get_value("Communication", name, "communication_date"),
@@ -208,6 +209,31 @@ class TestUnsubscribedEmails(IntegrationTestCase):
 		with self.assertRaises(frappe.PermissionError):
 			get_unsubscribed_emails([self.record], "CRM Lead", self.lead.name)
 
+	def test_users_without_a_sales_role_cannot_check_addresses(self):
+		for user_type, roles in (("Website User", []), ("System User", [{"role": "Desk User"}])):
+			user = make_user(user_type, roles)
+			frappe.set_user(user.name)
+			contact = frappe.get_doc(
+				{"doctype": "Contact", "first_name": "Own", "email_ids": [{"email_id": self.everything}]}
+			).insert()
+			with self.assertRaises(frappe.PermissionError):
+				get_unsubscribed_emails([self.everything], "Contact", contact.name)
+			frappe.set_user("Administrator")
+
+	def test_sales_user_checks_addresses_on_their_lead(self):
+		user = make_user("System User", [{"role": "Sales User"}])
+		frappe.db.set_value("CRM Lead", self.lead.name, "lead_owner", user.name)
+		frappe.set_user(user.name)
+		emails = [self.record, self.everything, self.ok]
+		self.assertEqual(
+			sorted(get_unsubscribed_emails(emails, "CRM Lead", self.lead.name)),
+			sorted([self.record, self.everything]),
+		)
+
+	def test_only_doctypes_that_open_in_crm(self):
+		with self.assertRaises(frappe.DoesNotExistError):
+			get_unsubscribed_emails([self.everything], "System Settings", "System Settings")
+
 	def test_checks_at_most_200_addresses(self):
 		emails = [f"{index}@example.com" for index in range(MAX_UNSUBSCRIBED_CHECK)]
 		self.assertEqual(get_unsubscribed_emails(emails, "CRM Lead", self.lead.name), [])
@@ -219,6 +245,19 @@ class TestUnsubscribedEmails(IntegrationTestCase):
 		for item in (1, {"email": self.record}, None):
 			with self.assertRaises(FrappeTypeError):
 				get_unsubscribed_emails(emails=[self.record, item], doctype="CRM Lead", name=self.lead.name)
+
+
+def make_user(user_type, roles):
+	return frappe.get_doc(
+		{
+			"doctype": "User",
+			"email": f"unsubscribed-{frappe.generate_hash(length=6)}@example.com",
+			"first_name": "Checker",
+			"user_type": user_type,
+			"send_welcome_email": 0,
+			"roles": roles,
+		}
+	).insert(ignore_permissions=True)
 
 
 def create_lead(first_name):

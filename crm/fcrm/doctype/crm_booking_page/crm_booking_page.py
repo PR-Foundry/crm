@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import get_time
+from frappe.utils import get_time, get_user_display_id
 
 
 class CRMBookingPage(Document):
@@ -50,7 +50,9 @@ class CRMBookingPage(Document):
 		allowed = crm_users(hosts)
 		for host in hosts:
 			if host not in allowed:
-				frappe.throw(_("{0} can't host bookings: they aren't a CRM user").format(host))
+				frappe.throw(
+					_("{0} can't host bookings: they aren't a CRM user").format(get_user_display_id(host))
+				)
 
 	def validate_location(self):
 		if self.location_type != "Custom link":
@@ -64,7 +66,9 @@ class CRMBookingPage(Document):
 			self.validate_host_links()
 		elif self.hosts and not (self.hosts[0].meeting_link or is_web_link(self.location)):
 			host = self.hosts[0]
-			frappe.throw(_("Add a meeting link for {0}").format(host.full_name or host.user))
+			frappe.throw(
+				_("Add a meeting link for {0}").format(host.full_name or get_user_display_id(host.user))
+			)
 
 	def hosts_changed(self) -> bool:
 		"""Pages saved before host links existed keep saving until their hosts or location change."""
@@ -75,7 +79,7 @@ class CRMBookingPage(Document):
 		"""Hosts sharing a link would meet guests booked at the same time in one room."""
 		seen = {}
 		for host in self.hosts:
-			name = host.full_name or host.user
+			name = host.full_name or get_user_display_id(host.user)
 			link = (host.meeting_link or "").strip().rstrip("/")
 			if not link:
 				frappe.throw(_("Add a meeting link for {0}").format(name))
@@ -99,7 +103,7 @@ class CRMBookingPage(Document):
 	def ensure_form(self):
 		"""Each page owns a CRM web form for its document type, created with the page.
 		Bookings need an email, so the form always asks for one."""
-		from crm.api.form import _save_form
+		from crm.api.settings.web_forms import save_crm_form
 
 		if not self.is_new() and self.has_value_changed("web_form"):
 			frappe.throw(_("A booking page's form can't be swapped for another"))
@@ -108,7 +112,7 @@ class CRMBookingPage(Document):
 		if not self.web_form:
 			# Web Forms are named after their title, so make it unique; it's never shown
 			key = frappe.generate_hash(length=10).lower()
-			self.web_form = _save_form(
+			self.web_form = save_crm_form(
 				None,
 				{
 					"title": f"{self.title} (booking {key})",

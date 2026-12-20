@@ -123,7 +123,7 @@ const userExistMessage = computed(() => {
   if (!inviteesSet.size) return null
 
   if (!users.data?.crmUsers?.length) return null
-  const existingEmails = users.data.crmUsers.map((user) => user.name)
+  const existingEmails = users.data.crmUsers.map((user) => user.email)
   const existingUsersSet = new Set(existingEmails)
 
   const existingInvitees = inviteesSet.intersection(existingUsersSet)
@@ -176,18 +176,27 @@ const roleMap = {
 }
 
 const inviteByEmail = createResource({
-  url: 'crm.api.invite_by_email',
+  url: 'crm.api.team.invite_by_email',
   makeParams() {
     return {
       emails: convertArrayToString(invitees.value),
       role: role.value,
     }
   },
-  onSuccess() {
+  onSuccess(data) {
     role.value = 'Sales User'
     error.value = null
     invitees.value = []
     pendingInvitations.reload()
+    if (data?.existing_members?.length) {
+      toast.warning(
+        __('Already a user: {0}', [data.existing_members.join(', ')]),
+      )
+    }
+    if (data?.existing_invites?.length) {
+      toast.info(__('Already invited: {0}', [data.existing_invites.join(', ')]))
+    }
+    if (!data?.to_invite?.length) return
     toast.success(__('Invitations sent successfully'))
     completeStep('invite_your_team')
     capture('user_invited')

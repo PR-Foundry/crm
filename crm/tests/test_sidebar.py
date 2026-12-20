@@ -7,11 +7,11 @@ import frappe
 from frappe.desk.doctype.custom_sidebar.address import SidebarAddress
 from frappe.tests import IntegrationTestCase
 
-from crm.api import sidebar as api
-from crm.api.sidebar import get_sidebar, get_sidebar_layer, save_sidebar_layer, search_sidebar_doctypes
+from crm.api.customize import ui as api
+from crm.api.customize.ui import get_sidebar, get_sidebar_layer, save_sidebar_layer, search_sidebar_doctypes
 from crm.fcrm import sidebar
 from crm.fcrm.sidebar import SIDEBAR, get_items_for_boot
-from crm.patches.v1_0 import add_customize_sidebar_menu_item
+from crm.patches.v1_0 import add_customize_sidebar_menu_item, add_inbox_to_sidebar_layers
 
 AGENT = "sidebar.agent@example.com"
 OTHER_AGENT = "sidebar.other@example.com"
@@ -20,6 +20,7 @@ OUTSIDER = "sidebar.outsider@example.com"
 TODAY = [
 	"home",
 	"dashboard",
+	"inbox",
 	"leads",
 	"deals",
 	"contacts",
@@ -28,6 +29,7 @@ TODAY = [
 	"tasks",
 	"calendar",
 	"call_logs",
+	"chats",
 	"public_views",
 	"pinned_views",
 ]
@@ -125,8 +127,8 @@ class TestCRMSidebar(IntegrationTestCase):
 		frappe.set_user(AGENT)
 		items = get_sidebar()
 		self.assertEqual(keys(items), TODAY)
-		self.assertEqual({item["type"] for item in items[:10]}, {"CRM Page"})
-		self.assertEqual({item["type"] for item in items[10:]}, {"View Section"})
+		self.assertEqual({item["type"] for item in items[:11]}, {"CRM Page"})
+		self.assertEqual({item["type"] for item in items[11:]}, {"View Section"})
 		self.assertFalse(frappe.db.exists("Custom Sidebar", {"sidebar": SIDEBAR}))
 
 	def test_the_site_layer_round_trips_as_overrides_and_anchors(self):
@@ -209,6 +211,27 @@ class TestCRMSidebar(IntegrationTestCase):
 
 		frappe.set_user(AGENT)
 		self.assertEqual(keys(get_sidebar()), TODAY)
+
+	def test_a_section_icon_saves_and_follows_the_layers(self):
+		def change(items):
+			by_key(items, "public_views")["icon"] = "megaphone"
+			items.append({**new_section("Sales ops"), "icon": "briefcase"})
+
+		state = self.edit_site(change)
+		section = state["items"][-1]["key"]
+		self.edit_user(AGENT, lambda items: by_key(items, section).update(icon="target"))
+
+		frappe.set_user(AGENT)
+		icons = {item["key"]: item["icon"] for item in get_sidebar()}
+		self.assertEqual(icons["public_views"], "megaphone")
+		self.assertEqual(icons[section], "target")
+
+		frappe.set_user(OTHER_AGENT)
+		self.assertEqual(by_key(get_sidebar(), section)["icon"], "briefcase")
+
+		self.edit_user(AGENT, lambda items: by_key(items, section).update(icon=""))
+		frappe.set_user(AGENT)
+		self.assertEqual(by_key(get_sidebar(), section)["icon"], "briefcase")
 
 	def test_only_editor_roles_reach_the_site_layer(self):
 		frappe.set_user(AGENT)
@@ -316,6 +339,37 @@ class TestCRMSidebar(IntegrationTestCase):
 		with self.assertRaisesRegex(frappe.ValidationError, "cannot go in Public Views"):
 			self.edit_site(place_after_public_views)
 
+	def test_a_moved_section_keeps_its_place(self):
+		def chats_last(items):
+			items.append(items.pop(next(i for i, item in enumerate(items) if item["key"] == "chats")))
+
+		saved = self.edit_site(chats_last)
+		self.assertEqual(keys(saved["items"])[-3:], ["public_views", "pinned_views", "chats"])
+		frappe.set_user(AGENT)
+		self.assertEqual(keys(get_sidebar())[-3:], ["public_views", "pinned_views", "chats"])
+
+	def test_a_section_a_user_moved_keeps_its_place(self):
+		def chats_below_public(items):
+			chats = items.pop(next(i for i, item in enumerate(items) if item["key"] == "chats"))
+			at = next(i for i, item in enumerate(items) if item["key"] == "pinned_views")
+			items.insert(at, chats)
+
+		saved = self.edit_user(AGENT, chats_below_public)
+		self.assertEqual(keys(saved["items"])[-3:], ["public_views", "chats", "pinned_views"])
+		frappe.set_user(AGENT)
+		self.assertEqual(keys(get_sidebar())[-3:], ["public_views", "chats", "pinned_views"])
+
+	def test_a_moved_view_section_keeps_its_place(self):
+		def pinned_first(items):
+			at = next(i for i, item in enumerate(items) if item["key"] == "public_views")
+			items.insert(
+				at, items.pop(next(i for i, item in enumerate(items) if item["key"] == "pinned_views"))
+			)
+
+		self.edit_site(pinned_first)
+		frappe.set_user(AGENT)
+		self.assertEqual(keys(get_sidebar())[-3:], ["chats", "pinned_views", "public_views"])
+
 	def test_two_sections_with_one_label_are_refused(self):
 		with self.assertRaisesRegex(frappe.ValidationError, duplicate_refusal_pattern("Ops")):
 			self.edit_site(lambda items: items.extend([new_section("Ops"), new_section("Ops")]))
@@ -390,7 +444,7 @@ class TestSidebarApiContracts(IntegrationTestCase):
 	def assert_whitelisted(self, method, http_method, args):
 		self.assertIn(method, frappe.whitelisted)
 		self.assertIn(http_method, frappe.allowed_http_methods_for_whitelisted_func[method])
-		self.assertEqual(method.__module__, "crm.api.sidebar")
+		self.assertEqual(method.__module__, "crm.api.customize.ui")
 		self.assertEqual(list(inspect.signature(method).parameters), args)
 
 	def assert_layer(self, state, layer):
@@ -462,3 +516,71 @@ class TestCustomizeSidebarPatch(IntegrationTestCase):
 		self.assertEqual(rows["about"].parent_submenu, "help")
 		self.assertEqual(rows["documentation"].parent_submenu, "help")
 		self.assertFalse(rows["logout"].parent_submenu)
+
+
+class TestInboxSidebarPatch(IntegrationTestCase):
+	def setUp(self):
+		make_user(AGENT, "Sales User")
+		make_user(MANAGER, "Sales User", "Sales Manager")
+		for name in frappe.get_all("Custom Sidebar", {"sidebar": SIDEBAR}, pluck="name"):
+			frappe.delete_doc("Custom Sidebar", name, ignore_permissions=True, force=True)
+		self.addCleanup(frappe.set_user, "Administrator")
+
+	def save_before_inbox(self, layer, user, change):
+		"""Save a layer as its editor did on a site from before the Inbox row."""
+		inbox = frappe.db.get_value("Sidebar Item", {"parent": SIDEBAR, "key": "inbox"}, "*")
+		frappe.db.delete("Sidebar Item", {"name": inbox.name})
+		frappe.clear_document_cache("Sidebar", SIDEBAR)
+		frappe.set_user(user)
+		state = get_sidebar_layer(layer)
+		self.assertNotIn("inbox", keys(state["items"]))
+		change(state["items"])
+		save(layer, state, state["items"])
+		frappe.set_user("Administrator")
+		frappe.get_doc({**inbox, "doctype": "Sidebar Item"}).db_insert()
+		frappe.clear_document_cache("Sidebar", SIDEBAR)
+
+	def test_inbox_follows_a_moved_dashboard(self):
+		self.save_before_inbox("site", MANAGER, lambda items: move_to_top(items, "dashboard"))
+		frappe.set_user(AGENT)
+		self.assertEqual(keys(get_sidebar())[:3], ["dashboard", "home", "inbox"])
+
+		frappe.set_user("Administrator")
+		add_inbox_to_sidebar_layers.execute()
+		add_inbox_to_sidebar_layers.execute()
+		frappe.set_user(AGENT)
+		self.assertEqual(keys(get_sidebar())[:3], ["dashboard", "inbox", "home"])
+
+	def test_inbox_is_first_when_dashboard_is_hidden(self):
+		self.save_before_inbox("user", AGENT, lambda items: by_key(items, "dashboard").update(hidden=1))
+		add_inbox_to_sidebar_layers.execute()
+		# the user's layer was rewritten as its owner, then the patch's user came back
+		self.assertEqual(frappe.session.user, "Administrator")
+		frappe.set_user(AGENT)
+		self.assertEqual(keys(get_sidebar())[:2], ["inbox", "home"])
+
+	def test_a_layer_that_placed_inbox_keeps_it(self):
+		def inbox_last_of_pages(items):
+			inbox = by_key(items, "inbox")
+			items.remove(inbox)
+			items.insert(keys(items).index("call_logs") + 1, inbox)
+
+		frappe.set_user(MANAGER)
+		state = get_sidebar_layer("site")
+		inbox_last_of_pages(state["items"])
+		save("site", state, state["items"])
+		frappe.set_user("Administrator")
+		add_inbox_to_sidebar_layers.execute()
+		frappe.set_user(AGENT)
+		self.assertEqual(keys(get_sidebar())[9:11], ["call_logs", "inbox"])
+
+	def test_inbox_already_after_dashboard_is_not_rewritten(self):
+		items = [{"key": "dashboard"}, {"key": "inbox"}, {"key": "home"}]
+		self.assertFalse(add_inbox_to_sidebar_layers.place_inbox(items))
+		self.assertEqual(keys(items), ["dashboard", "inbox", "home"])
+
+	def test_a_layer_that_fails_to_save_does_not_stop_the_patch(self):
+		self.save_before_inbox("user", AGENT, lambda items: move_to_top(items, "dashboard"))
+		with patch.object(add_inbox_to_sidebar_layers, "write_layer", side_effect=frappe.ValidationError):
+			add_inbox_to_sidebar_layers.execute()
+		self.assertEqual(frappe.session.user, "Administrator")

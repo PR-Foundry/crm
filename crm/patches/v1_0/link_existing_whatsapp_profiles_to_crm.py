@@ -3,15 +3,15 @@
 
 import frappe
 
-from crm.integrations.api import find_by_phone
+from crm.integrations.phone_lookup import find_by_phone
 
 
 def execute():
 	"""Link existing WhatsApp Profile records to matching CRM entities.
 
 	This is a one-time migration for profiles created before the auto-linking
-	feature was added. It uses the same logic as _link_profile_to_crm_entities()
-	in crm.api.whatsapp.
+	feature was added. Links every match; keep_whatsapp_chats_on_one_record later
+	keeps one lead or deal per profile.
 
 	Idempotent: safe to run multiple times.
 	"""

@@ -1,5 +1,7 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+
 // useDocument's checkModified save: values go to crm.api.record.update_record
-// with the loaded `modified`, and a refused stale save is kept as `conflict`.
+// with their loaded values, and a refused stale save is kept as `conflict`.
 vi.mock('@/data/script', () => ({
   getScript: () => ({ setupScript: vi.fn(), scripts: {} }),
 }))
@@ -32,10 +34,14 @@ vi.mock('@/utils', () => ({
   sanitizeText: (t) => t,
 }))
 vi.mock('@/utils/fieldTransforms', () => ({ findMissingRequired: () => [] }))
-vi.mock('@/utils/whatsappRecipient', () => ({
-  CONFIRM_RECIPIENT_CHANGE: {},
+const { confirmRecipientChange } = vi.hoisted(() => ({
   confirmRecipientChange: vi.fn(),
-  isRecipientChangeRefusal: () => false,
+}))
+vi.mock('@/utils/whatsappRecipient', () => ({
+  CONFIRM_RECIPIENT_CHANGE: { confirm_whatsapp_recipient_change: 1 },
+  confirmRecipientChange,
+  isRecipientChangeRefusal: (error) =>
+    error?.exc_type === 'WhatsAppChatMoveError',
 }))
 
 const { toast, call } = vi.hoisted(() => ({
@@ -68,7 +74,7 @@ function openRecord(name, checkModified = true) {
 beforeEach(() => vi.clearAllMocks())
 
 describe('useDocument with checkModified', () => {
-  it('saves the writable changes with the loaded modified, then reloads', async () => {
+  it('saves the writable changes with their loaded values, then reloads', async () => {
     const document = openRecord('GRC-1')
     call.mockResolvedValue('m2')
 
@@ -78,10 +84,20 @@ describe('useDocument with checkModified', () => {
       doctype: 'GR Contract',
       name: 'GRC-1',
       values: { party: 'Globex' },
-      modified: 'm1',
+      original: { party: 'Acme' },
     })
     expect(document.reload).toHaveBeenCalled()
     expect(document.conflict).toBe(null)
+  })
+
+  it('sends null as the loaded value of a field the loaded record lacked', async () => {
+    const document = openRecord('GRC-3')
+    delete document.originalDoc.party
+    call.mockResolvedValue('m2')
+
+    await document.save.submit()
+
+    expect(call.mock.calls[0][1].original).toStrictEqual({ party: null })
   })
 
   it('keeps a refused stale save as a conflict, with the edit', async () => {
@@ -104,5 +120,40 @@ describe('useDocument with checkModified', () => {
     await document.save.submit()
 
     expect(call.mock.calls[0][0]).toBe('crm.api.record.update_record')
+  })
+})
+
+describe('useDocument with checkModified, when the save moves a WhatsApp chat', () => {
+  const REFUSAL = { exc_type: 'WhatsAppChatMoveError', messages: ['On lead A'] }
+
+  it('asks, then saves again with the confirmation', async () => {
+    const document = openRecord('GRC-5')
+    const onSuccess = vi.fn()
+    call.mockRejectedValueOnce(REFUSAL).mockResolvedValueOnce('m2')
+    confirmRecipientChange.mockResolvedValue(true)
+
+    await document.save.submit(null, { onSuccess })
+
+    expect(confirmRecipientChange).toHaveBeenCalledWith(REFUSAL)
+    expect(call.mock.calls[1][1]).toMatchObject({
+      values: { party: 'Globex' },
+      confirm_whatsapp_recipient_change: 1,
+    })
+    expect(onSuccess).toHaveBeenCalled()
+    expect(toast.error).not.toHaveBeenCalled()
+  })
+
+  it('puts the saved value back when the user backs out', async () => {
+    const document = openRecord('GRC-6')
+    const onError = vi.fn()
+    call.mockRejectedValueOnce(REFUSAL)
+    confirmRecipientChange.mockResolvedValue(false)
+
+    await document.save.submit(null, { onError })
+
+    expect(call).toHaveBeenCalledTimes(1)
+    expect(document.doc.party).toBe('Acme')
+    expect(onError).toHaveBeenCalledWith(REFUSAL)
+    expect(toast.error).not.toHaveBeenCalled()
   })
 })

@@ -1,16 +1,20 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope } from 'vue'
 
-const { call, openEmail, getEmailDraft } = vi.hoisted(() => ({
-  call: vi.fn(),
-  openEmail: vi.fn(),
-  getEmailDraft: vi.fn(),
-}))
+const { call, openEmail, openEmailTemplates, getEmailDraft } = vi.hoisted(
+  () => ({
+    call: vi.fn(),
+    openEmail: vi.fn(),
+    openEmailTemplates: vi.fn(),
+    getEmailDraft: vi.fn(),
+  }),
+)
 
 vi.mock('frappe-ui', () => ({ call }))
 vi.mock('@framework/ui/components/Composer', () => ({
   getEmailDraft,
   openEmail,
+  openEmailTemplates,
 }))
 vi.mock('@/stores/users', () => ({
   usersStore: () => ({
@@ -23,6 +27,7 @@ const {
   getUnsubscribedEmails,
   notifyEmailSent,
   onRecordEmailSent,
+  openEmailTemplatePicker,
   openRecordEmail,
 } = await import('@/composables/recordEmail')
 
@@ -65,6 +70,12 @@ describe('openRecordEmail', () => {
     })
   })
 
+  it('reopens a forward with no recipient as it is', () => {
+    getEmailDraft.mockReturnValue({ quoted: '<p>Forwarded</p>', to: [] })
+    openRecordEmail('CRM Lead', lead)
+    expect(openEmail).toHaveBeenCalledWith('CRM Lead', 'CRM-LEAD-0001', {})
+  })
+
   it("puts a contact's address in To, over a draft's", () => {
     getEmailDraft.mockReturnValue({ to: ['someone@example.com'] })
     openRecordEmail('CRM Deal', { name: 'D-1' }, 'ada@example.com')
@@ -86,11 +97,14 @@ describe('getUnsubscribedEmails', () => {
     expect(await getUnsubscribedEmails('Contact', 'Ada', emails)).toEqual([
       'ada@example.com',
     ])
-    expect(call).toHaveBeenCalledWith('crm.api.get_unsubscribed_emails', {
-      emails,
-      doctype: 'Contact',
-      name: 'Ada',
-    })
+    expect(call).toHaveBeenCalledWith(
+      'crm.api.activity.get_unsubscribed_emails',
+      {
+        emails,
+        doctype: 'Contact',
+        name: 'Ada',
+      },
+    )
   })
 })
 
@@ -120,5 +134,12 @@ describe('onRecordEmailSent', () => {
     scope.stop()
     notifyEmailSent({ doctype: 'CRM Lead', name: 'CRM-LEAD-0001' })
     expect(callback).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('openEmailTemplatePicker', () => {
+  it("asks the record's writer for its template picker", async () => {
+    await openEmailTemplatePicker('CRM Lead', 'CRM-LEAD-0001')
+    expect(openEmailTemplates).toHaveBeenCalledWith('CRM Lead', 'CRM-LEAD-0001')
   })
 })

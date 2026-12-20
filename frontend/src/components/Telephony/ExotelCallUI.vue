@@ -2,7 +2,7 @@
   <div>
     <div
       v-show="showSmallCallPopup"
-      class="ml-2 flex cursor-pointer select-none items-center justify-between gap-1 rounded-full bg-surface-gray-10 px-2 py-[7px] text-base text-ink-gray-2"
+      class="ml-2 flex min-w-0 cursor-pointer select-none items-center justify-between gap-1 whitespace-nowrap rounded-full bg-surface-gray-10 px-2 py-[7px] text-base text-ink-gray-2"
       @click="toggleCallPopup"
     >
       <div
@@ -16,8 +16,10 @@
         />
         <AvatarIcon v-else class="size-3" />
       </div>
-      <span>{{ contact?.full_name ?? contact?.mobile_no }}</span>
-      <span>·</span>
+      <span class="max-w-[120px] truncate" data-call-name>
+        {{ contact?.full_name ?? contact?.mobile_no }}
+      </span>
+      <span data-call-name>·</span>
       <div v-if="callStatus == 'In progress'">
         {{ counterUp?.updatedTime }}
       </div>
@@ -234,7 +236,7 @@ import TaskPanel from '@/components/Telephony/TaskPanel.vue'
 import CountUpTimer from '@/components/CountUpTimer.vue'
 import RichTextField from '@/components/RichTextField.vue'
 import { globalStore } from '@/stores/global'
-import { sessionStore } from '@/stores/session'
+import { usersStore } from '@/stores/users'
 import { useDraggable, useWindowSize } from '@vueuse/core'
 import { Avatar, Button, createResource, toast } from 'frappe-ui'
 import { ref, onBeforeUnmount, watch, nextTick } from 'vue'
@@ -270,7 +272,8 @@ const contact = ref({
 })
 
 const getContact = createResource({
-  url: 'crm.integrations.api.get_contact_by_phone_number',
+  url: 'crm.api.integrations.telephony.get_contact_by_phone_number',
+  method: 'GET',
   makeParams() {
     return {
       phone_number: phoneNumber.value,
@@ -311,7 +314,7 @@ function showNoteWindow() {
 
 function createUpdateNote() {
   createResource({
-    url: 'crm.integrations.api.add_note_to_call_log',
+    url: 'crm.api.integrations.telephony.add_note_to_call_log',
     params: {
       call_sid: callData.value.CallSid,
       note: note.value,
@@ -350,7 +353,7 @@ function showTaskWindow() {
 
 function createUpdateTask() {
   createResource({
-    url: 'crm.integrations.api.add_task_to_call_log',
+    url: 'crm.api.integrations.telephony.add_task_to_call_log',
     params: {
       call_sid: callData.value.CallSid,
       task: task.value,
@@ -385,7 +388,7 @@ function makeOutgoingCall(number) {
   phoneNumber.value = number
 
   createResource({
-    url: 'crm.integrations.exotel.handler.make_a_call',
+    url: 'crm.api.integrations.telephony.make_a_call',
     params: { to_number: phoneNumber.value },
     auto: true,
     onSuccess(callDetails) {
@@ -415,10 +418,10 @@ function setup() {
     callData.value = data
 
     callStatus.value = updateStatus(data)
-    const { user } = sessionStore()
+    const { getUser } = usersStore()
 
     if (!showCallPopup.value && !showSmallCallPopup.value) {
-      if (data.AgentEmail && data.AgentEmail == (user || user.value)) {
+      if (data.AgentEmail && data.AgentEmail == getUser().email) {
         // Incoming call
         phoneNumber.value = data.CallFrom || data.From
         showCallPopup.value = true

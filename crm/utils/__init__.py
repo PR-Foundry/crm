@@ -61,66 +61,6 @@ def phone_search_digits(phone_number: str, region: str | None = None) -> str:
 	return re.sub(r"\D", "", phone_number or "")
 
 
-def parse_phone_number(phone_number: str, default_country: str | None = None):
-	try:
-		# Parse the number
-		number = phonenumbers.parse(phone_number, default_country or get_default_region())
-
-		# Get various information about the number
-		result = {
-			"is_valid": phonenumbers.is_valid_number(number),
-			"country_code": number.country_code,
-			"national_number": str(number.national_number),
-			"formats": {
-				"international": phonenumbers.format_number(number, PNF.INTERNATIONAL),
-				"national": phonenumbers.format_number(number, PNF.NATIONAL),
-				"E164": phonenumbers.format_number(number, PNF.E164),
-				"RFC3966": phonenumbers.format_number(number, PNF.RFC3966),
-			},
-			"type": phonenumbers.number_type(number),
-			"country": phonenumbers.region_code_for_number(number),
-			"is_possible": phonenumbers.is_possible_number(number),
-		}
-
-		return {"success": True, **result}
-	except NumberParseException as e:
-		return {"success": False, "error": str(e)}
-
-
-def are_same_phone_number(
-	number1: str, number2: str, default_region: str | None = None, validate: bool = True
-):
-	"""
-	Check if two phone numbers are the same, regardless of their format.
-
-	Args:
-	    number1 (str): First phone number
-	    number2 (str): Second phone number
-	    default_region (str): Default region code for parsing ambiguous numbers
-
-	Returns:
-	    bool: True if numbers are same, False otherwise
-	"""
-	default_region = default_region or get_default_region()
-	try:
-		# Parse both numbers
-		parsed1 = phonenumbers.parse(number1, default_region)
-		parsed2 = phonenumbers.parse(number2, default_region)
-
-		# Check if both numbers are valid
-		if validate and not (phonenumbers.is_valid_number(parsed1) and phonenumbers.is_valid_number(parsed2)):
-			return False
-
-		# Convert both to E164 format and compare
-		formatted1 = phonenumbers.format_number(parsed1, phonenumbers.PhoneNumberFormat.E164)
-		formatted2 = phonenumbers.format_number(parsed2, phonenumbers.PhoneNumberFormat.E164)
-
-		return formatted1 == formatted2
-
-	except phonenumbers.NumberParseException:
-		return False
-
-
 def seconds_to_duration(seconds: float | int) -> str:
 	if not seconds:
 		return "0s"
@@ -251,28 +191,31 @@ def create_lead_from_incoming_email(doc: Communication, method: str | None = Non
 	if frappe.db.exists("CRM Lead", {"email": doc.sender}):
 		return
 
-	if _is_automated_email_sender(doc.sender):
+	if is_automated_email_sender(doc.sender):
 		return
 
-	lead = frappe.new_doc("CRM Lead")
-	lead.email = doc.sender
-
-	if doc.sender_full_name:
-		lead.first_name = doc.sender_full_name.split(" ")[0]
-		lead.last_name = (
-			doc.sender_full_name.split(" ")[-1] if len(doc.sender_full_name.split(" ")) > 1 else ""
-		)
-	else:
-		lead.first_name = doc.sender.split("@")[0]
-
-	if frappe.db.exists("CRM Lead Source", "Email"):
-		lead.source = "Email"
-
+	lead = new_lead_from_sender(doc.sender, doc.sender_full_name)
 	lead.insert(ignore_permissions=True)
 
 	doc.reference_doctype = "CRM Lead"
 	doc.reference_name = lead.name
 	doc.save(ignore_permissions=True)
+
+
+def new_lead_from_sender(email: str, full_name: str | None):
+	"""An unsaved CRM Lead for an email sender: name from the sender name, source Email when it exists."""
+	lead = frappe.new_doc("CRM Lead")
+	lead.email = email
+
+	if full_name:
+		lead.first_name = full_name.split(" ")[0]
+		lead.last_name = full_name.split(" ")[-1] if len(full_name.split(" ")) > 1 else ""
+	else:
+		lead.first_name = email.split("@")[0]
+
+	if frappe.db.exists("CRM Lead Source", "Email"):
+		lead.source = "Email"
+	return lead
 
 
 _AUTOMATED_SENDER_LOCAL_PARTS = frozenset(
@@ -290,7 +233,7 @@ _AUTOMATED_SENDER_LOCAL_PARTS = frozenset(
 )
 
 
-def _is_automated_email_sender(sender: str | None) -> bool:
+def is_automated_email_sender(sender: str | None) -> bool:
 	"""Newsletters and machine mail should not become CRM Leads.
 
 	Communication does not store the raw headers, so Auto-Submitted and
@@ -350,7 +293,7 @@ def on_communication_update(doc: Communication, method: str | None = None):
 
 def _record_email_interaction(doc: Communication):
 	# Circular import: crm.api imports crm.utils.
-	from crm.api.interactions import record
+	from crm.api.activity.interactions import record
 
 	direction = {"Received": "Inbound", "Sent": "Outbound"}.get(doc.sent_or_received)
 	if doc.communication_type != "Communication" or not direction or frappe.flags.crm_automated_email:
@@ -367,14 +310,25 @@ def _record_email_interaction(doc: Communication):
 
 
 def _email_reply(doc: Communication):
-	from crm.api.reply_alerts import Reply
+	from crm.api.activity.reply_alerts import Reply
 
-	sender_name, sender_email = parseaddr(doc.sender or "")
+	sender_email, sender_name = get_email_sender(doc.sender, doc.sender_full_name)
 	return Reply(
 		channel="Email",
 		source_doctype=doc.doctype,
 		source_name=doc.name,
-		sender_name=doc.sender_full_name or sender_name or sender_email,
+		sender_name=sender_name,
 		preview=doc.subject,
-		sender_user=sender_email and frappe.db.get_value("User", {"email": sender_email}),
+		sender_user=frappe.utils.get_user_by_email(sender_email, include_standard_users=True),
+		sender=sender_email,
 	)
+
+
+def get_email_sender(sender: str | None, full_name: str | None) -> tuple[str, str | None]:
+	"""A received email's address, lower case, and its sender's name.
+
+	No name when the mail gives only the address."""
+	parsed_name, address = parseaddr(sender or "")
+	address = address.strip().lower()
+	name = full_name or parsed_name
+	return address, (name if name and name.strip().lower() != address else None)

@@ -1,5 +1,5 @@
 import { io } from 'socket.io-client'
-import { getCachedListResource, getCachedResource } from 'frappe-ui'
+import { getCachedListResource, getCachedResource, toast } from 'frappe-ui'
 
 export function initSocket() {
   let socketio_port = window.socketio_port || 9000
@@ -26,6 +26,14 @@ export function initSocket() {
         resource.reload()
       }
     }
+  })
+  // a page script was saved or deleted: the next page this tab opens runs the new one
+  socket.on('crm_form_script_updated', () =>
+    import('@/router').then(({ reloadOnNextPage }) => reloadOnNextPage()),
+  )
+  // ERPNext made a customer from a deal this user changed, on any page
+  socket.on('crm_customer_created', () => {
+    toast.success(__('Customer Created Successfully'))
   })
   return socket
 }

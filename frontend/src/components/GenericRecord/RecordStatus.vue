@@ -11,18 +11,24 @@
   />
   <!-- the badge after the title shows a status this picker cannot change -->
   <Dropdown
-    v-else-if="kind === 'status' && canSetStatus && part !== 'primary'"
+    v-else-if="hasStatusPicker"
+    v-model:open="pickerOpen"
     :options="statusOptions"
     align="end"
   >
-    <Button
-      :label="currentStatus?.label || doc.status || __('Set status')"
-      iconRight="lucide-chevron-down"
+    <ShortcutTooltip
+      :label="__('Change status')"
+      :combo="getShortcutCombo(SHORTCUTS.status)"
     >
-      <template v-if="currentDot" #prefix>
-        <IndicatorIcon v-bind="currentDot" />
-      </template>
-    </Button>
+      <Button
+        :label="currentStatus?.label || doc.status || __('Set status')"
+        iconRight="lucide-chevron-down"
+      >
+        <template v-if="currentDot" #prefix>
+          <IndicatorIcon v-bind="currentDot" />
+        </template>
+      </Button>
+    </ShortcutTooltip>
   </Dropdown>
 
   <template v-else-if="kind === 'docstatus' && part !== 'picker'">
@@ -54,21 +60,29 @@
 
   <!-- the state is the badge after the title; its transitions stay here -->
   <Dropdown
-    v-else-if="kind === 'workflow' && part !== 'primary'"
+    v-else-if="hasWorkflowPicker"
+    v-model:open="pickerOpen"
     :options="transitionOptions"
     align="end"
   >
-    <Button
-      :label="__('Actions')"
-      iconRight="lucide-chevron-down"
-      :loading="running"
-    />
+    <ShortcutTooltip
+      :label="__('Change status')"
+      :combo="getShortcutCombo(SHORTCUTS.status)"
+    >
+      <Button
+        :label="__('Actions')"
+        iconRight="lucide-chevron-down"
+        :loading="running"
+      />
+    </ShortcutTooltip>
   </Dropdown>
 </template>
 
 <script setup>
 import RecordStatusPhone from '@/components/GenericRecord/phone/RecordStatusPhone.vue'
 import IndicatorIcon from '@/components/Icons/IndicatorIcon.vue'
+import ShortcutTooltip from '@/components/ShortcutTooltip.vue'
+import { SHORTCUTS, getShortcutCombo } from '@/utils/shortcuts'
 import { isPhone } from '@/composables/phone'
 import { getStatusDotProps, getStatusIcon } from '@/composables/useRecordStatus'
 import { getMeta } from '@/stores/meta'
@@ -147,25 +161,29 @@ const stateTheme = computed(() =>
   ),
 )
 
-const transitionOptions = computed(() => {
-  const options = (transitions.data || []).map((transition) => ({
+const transitionActions = computed(() => {
+  const actions = (transitions.data || []).map((transition) => ({
     label: __(transition.action),
     icon: 'lucide-arrow-right',
     disabled: props.isDirty,
+    reason: props.isDirty ? __('Save your changes first') : '',
     onClick: () => applyTransition(transition.action),
   }))
   if (props.doc.docstatus === 2 && props.permissions.amend) {
-    options.push({
+    actions.push({
       label: __('Amend'),
       icon: 'lucide-copy-plus',
       onClick: amend,
     })
   }
-  if (!options.length) {
-    options.push({ label: __('No actions for you'), disabled: true })
-  }
-  return options
+  return actions
 })
+
+const transitionOptions = computed(() =>
+  transitionActions.value.length
+    ? transitionActions.value
+    : [{ label: __('No actions for you'), disabled: true }],
+)
 
 // on a phone the status opens one sheet: the status options, or what can be done next
 const phoneStatus = computed(() => {
@@ -187,19 +205,20 @@ const phoneOptions = computed(() => {
   return docstatusOptions.value
 })
 
-const docstatusOptions = computed(() => {
+const docstatusActions = computed(() => {
   const { docstatus } = props.doc
   const {
     submit: canSubmit,
     cancel: canCancel,
     amend: canAmend,
   } = props.permissions
-  const options = [
+  return [
     docstatus === 0 &&
       canSubmit && {
-        label: props.isDirty ? __('Save your changes first') : __('Submit'),
+        label: __('Submit'),
         icon: 'lucide-arrow-right',
         disabled: props.isDirty,
+        reason: props.isDirty ? __('Save your changes first') : '',
         onClick: submit,
       },
     docstatus === 1 &&
@@ -216,9 +235,45 @@ const docstatusOptions = computed(() => {
         onClick: amend,
       },
   ].filter(Boolean)
-  return options.length
-    ? options
-    : [{ label: __('No actions for you'), icon: 'lucide-lock', disabled: true }]
+})
+
+const docstatusOptions = computed(() =>
+  docstatusActions.value.length
+    ? docstatusActions.value.map((action) => ({
+        ...action,
+        label: action.reason || action.label,
+      }))
+    : [
+        {
+          label: __('No actions for you'),
+          icon: 'lucide-lock',
+          disabled: true,
+        },
+      ],
+)
+
+/** What can be done next, for the palette: workflow transitions, or Submit, Cancel and Amend. A disabled one has a `reason`. */
+const nextActions = computed(() => {
+  if (kind.value === 'workflow') return transitionActions.value
+  return kind.value === 'docstatus' ? docstatusActions.value : []
+})
+
+// the S key opens the status menu, or a workflow's Actions
+const pickerOpen = ref(false)
+const hasStatusPicker = computed(
+  () =>
+    kind.value === 'status' && canSetStatus.value && props.part !== 'primary',
+)
+const hasWorkflowPicker = computed(
+  () => kind.value === 'workflow' && props.part !== 'primary',
+)
+
+defineExpose({
+  nextActions,
+  hasPicker: computed(
+    () => !isPhone.value && (hasStatusPicker.value || hasWorkflowPicker.value),
+  ),
+  openPicker: () => (pickerOpen.value = true),
 })
 
 const confirming = ref(null)

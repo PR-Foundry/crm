@@ -4,8 +4,11 @@
 import frappe
 from frappe import _
 from frappe.model.document import Document
+from frappe.utils import get_user_by_email
 
-from crm.api.user import add_flow_role_on_joining, validate_no_role_profile
+from crm.api.setup.lead_owners import add_invitee_to_rule
+from crm.api.team.roles import add_flow_role_on_joining, validate_no_role_profile
+from crm.utils.site_url import get_site_url
 
 
 class CRMInvitation(Document):
@@ -22,6 +25,7 @@ class CRMInvitation(Document):
 		email_sent_at: DF.Datetime | None
 		invited_by: DF.Link | None
 		key: DF.Data | None
+		lead_owner_rule: DF.Link | None
 		role: DF.Literal["", "Sales User", "Sales Manager", "System Manager"]
 		status: DF.Literal["", "Pending", "Accepted", "Expired"]
 	# end: auto-generated types
@@ -43,7 +47,7 @@ class CRMInvitation(Document):
 		self.invite_via_email()
 
 	def invite_via_email(self):
-		invite_link = frappe.utils.get_url(f"/api/method/crm.api.accept_invitation?key={self.key}")
+		invite_link = get_site_url(f"/api/method/crm.api.accept_invitation?key={self.key}")
 		if frappe.local.dev_server:
 			print(f"Invite link for {self.email}: {invite_link}")  # nosemgrep
 
@@ -62,13 +66,15 @@ class CRMInvitation(Document):
 	@frappe.whitelist()
 	def accept_invitation(self):
 		frappe.only_for(["System Manager", "Sales Manager"], True)
-		if frappe.db.exists("User", self.email):
+		if get_user_by_email(self.email):
 			frappe.only_for("System Manager")
-		if self.accept():
+		user, is_new_user = self.accept()
+		if is_new_user:
 			# the invitee was not around to set a password, mail them a link to do it
-			frappe.get_doc("User", self.email).send_welcome_mail_to_user()
+			user.send_welcome_mail_to_user()
 
 	def accept(self):
+		"""Give the invitee's user the role, creating the user if needed. Return (user, is_new_user)."""
 		if self.status != "Pending":
 			frappe.throw(_("Invalid or expired key"))
 
@@ -85,12 +91,18 @@ class CRMInvitation(Document):
 			self.update_module_in_user(user, "FCRM")
 		user.save(ignore_permissions=True)
 
+		# the pick ends with the invite, so it never blocks deleting the rule; links are
+		# checked before validate, so a rule deleted meanwhile must not reach the save
+		lead_owner_rule = self.lead_owner_rule
+		self.lead_owner_rule = None
 		self.status = "Accepted"
 		self.accepted_at = frappe.utils.now()
 		self.key = None
 		self.save(ignore_permissions=True)
+		if lead_owner_rule:
+			add_invitee_to_rule(lead_owner_rule, user.name)
 
-		return is_new_user
+		return user, is_new_user
 
 	def update_module_in_user(self, user, module):
 		block_modules = frappe.get_all(
@@ -103,12 +115,17 @@ class CRMInvitation(Document):
 			user.set("block_modules", block_modules)
 
 	def validate_existing_user(self):
+		user = get_user_by_email(self.email, include_standard_users=True)
+
+		if user in frappe.STANDARD_USERS:
+			frappe.throw(_("Standard users can't be invited"))
+
 		# the invite would be accepted but the role never applied, so fail early
-		if frappe.db.exists("User", self.email):
-			validate_no_role_profile(frappe.get_doc("User", self.email))
+		if user:
+			validate_no_role_profile(frappe.get_doc("User", user))
 
 	def create_user_if_not_exists(self):
-		if not frappe.db.exists("User", self.email):
+		if not (existing_user := get_user_by_email(self.email)):
 			first_name = self.email.split("@")[0].title()
 			user = frappe.get_doc(
 				doctype="User",
@@ -120,7 +137,7 @@ class CRMInvitation(Document):
 			).insert(ignore_permissions=True)
 			return user, True
 
-		return frappe.get_doc("User", self.email), False
+		return frappe.get_doc("User", existing_user), False
 
 
 def validate_can_invite(role: str):
@@ -131,15 +148,17 @@ def validate_can_invite(role: str):
 		frappe.throw(_("You are not allowed to invite {0}").format(_(role)), frappe.PermissionError)
 
 
-def expire_invitations():
+def expire_invitations(emails: list[str] | None = None):
 	"""expire invitations after 3 days"""
 	from frappe.utils import add_days, now
 
 	days = 3
-	invitations_to_expire = frappe.db.get_all(
-		"CRM Invitation", filters={"status": "Pending", "creation": ["<", add_days(now(), -days)]}
-	)
+	filters = {"status": "Pending", "creation": ["<", add_days(now(), -days)]}
+	if emails:
+		filters["email"] = ["in", emails]
+	invitations_to_expire = frappe.db.get_all("CRM Invitation", filters=filters)
 	for invitation in invitations_to_expire:
 		invitation = frappe.get_doc("CRM Invitation", invitation.name)
 		invitation.status = "Expired"
+		invitation.lead_owner_rule = None
 		invitation.save(ignore_permissions=True)

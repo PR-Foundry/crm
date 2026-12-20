@@ -6,6 +6,7 @@ import {
   getStatusLinkDoctype,
   hasStatusColors,
 } from '@/utils/recordStatus'
+import { SHORTCUTS } from '@/utils/shortcuts'
 
 const BREAK_TYPES = ['Section Break', 'Column Break', 'Tab Break']
 const NO_VALUE_TYPES = [
@@ -121,6 +122,36 @@ export function getRecordTitle(meta, doc, name) {
 }
 
 /** A doctype takes email when it appends incoming mail or has an Email field. */
+/**
+ * Whether the record's header may upload or remove its image: the doctype has
+ * an `image_field` that does not copy another record's (`fetch_from`), and the
+ * record is not read only.
+ */
+export function canChangeImage(meta, isReadOnly = false) {
+  if (!meta?.image_field || isReadOnly) return false
+  const field = meta.fields?.find((f) => f.fieldname === meta.image_field)
+  return !field?.fetch_from
+}
+
+/**
+ * Where a fetched image comes from, as desk v2 tells it: the record linked in
+ * the `fetch_from` field (`name` null while that field is empty), and the
+ * field's label. Null when the image is the record's own.
+ */
+export function getImageSource(meta, doc) {
+  const findField = (fieldname) =>
+    meta?.fields?.find((field) => field.fieldname === fieldname)
+  const fetchFrom = meta?.image_field && findField(meta.image_field)?.fetch_from
+  if (!fetchFrom) return null
+  const [fieldname] = fetchFrom.split('.')
+  const link = findField(fieldname)
+  return {
+    doctype: link?.options || null,
+    name: doc?.[fieldname] || null,
+    linkLabel: link?.label || fieldname,
+  }
+}
+
 export function hasEmail(meta) {
   return Boolean(
     meta?.email_append_to ||
@@ -128,13 +159,63 @@ export function hasEmail(meta) {
   )
 }
 
+// What a built-in tab's `+` adds: a key the page runs as a quick action, the
+// button's label, the shorter label Activity's New menu lists it by, and the
+// keyboard key that runs it
+const TAB_ACTIONS = {
+  emails: {
+    key: 'email',
+    label: 'New email',
+    menuLabel: 'Email',
+    shortcut: SHORTCUTS.email,
+  },
+  comments: {
+    key: 'comment',
+    label: 'New comment',
+    menuLabel: 'Comment',
+    shortcut: SHORTCUTS.comment,
+  },
+  calls: { key: 'logCall', label: 'Log a call', shortcut: SHORTCUTS.logCall },
+  tasks: {
+    key: 'task',
+    label: 'New task',
+    menuLabel: 'Task',
+    shortcut: SHORTCUTS.task,
+  },
+  notes: {
+    key: 'note',
+    label: 'New note',
+    menuLabel: 'Note',
+    shortcut: SHORTCUTS.note,
+  },
+  attachments: {
+    key: 'attach',
+    label: 'Upload',
+    menuLabel: 'Upload file',
+    shortcut: SHORTCUTS.attach,
+  },
+}
+
+const COMMENTS_TAB = {
+  value: 'comments',
+  label: 'Comments',
+  iconLeft: 'lucide-message-square',
+  type: 'comment',
+}
+
 /**
  * The record page's tabs. Details leads on a desktop, where Activity also
- * holds the comments; a phone opens Details as a sheet and keeps its Comments
- * tab. Emails only for a doctype that takes email; Calls, Tasks and Notes
- * only when the doctype's controller adds those rows to its timeline
- * (Activity leaves tasks out); Connections only when records that open in
- * CRM link here and the side panel has no Connections section.
+ * holds the comments and the Comments tab is `defaultHidden` (a page script's
+ * `hidden: false` shows it, see mergeFormTabs); a phone opens Details as a
+ * sheet and keeps its Comments tab. Emails only for a doctype that takes email; Calls, Tasks and Notes
+ * when the timeline has those rows (Activity leaves tasks out), and also
+ * before it has any when the doctype's timeline holds them (its script's
+ * `activityTabs`) and the user may add one (`can.task`, `can.note`; Calls
+ * while calling is on, `can.calling`); Connections only when records that
+ * open in CRM link here and the side panel has no Connections section. A tab
+ * the user may add to has an `action`: Attachments with `can.upload`.
+ * `withHidden` keeps the others too, with `condition: false`, as the
+ * Arrange page lists them.
  */
 export function getRecordTabs({
   meta,
@@ -142,64 +223,153 @@ export function getRecordTabs({
   connections = [],
   isPhone = false,
   hasConnectionsSection = false,
+  can = {},
+  activityTabs = [],
+  withHidden = false,
 }) {
   const has = (type) => activities.some((row) => row.type === type)
+  const canLogCall = Boolean(can.calling && can.logCall)
+  // a tab with no rows yet shows only where an added one will show up
+  const isAlwaysShown = (value, canAdd) =>
+    Boolean(canAdd) && activityTabs.includes(value)
   const details = {
     value: 'details',
     label: 'Details',
     iconLeft: 'lucide-file-text',
   }
-  return [
-    !isPhone && details,
-    {
-      value: 'activity',
-      label: 'Activity',
-      iconLeft: 'lucide-activity',
-      hiddenTypes: ['task'],
-    },
-    hasEmail(meta) && {
-      value: 'emails',
-      label: 'Emails',
-      iconLeft: 'lucide-mail',
-      type: 'email',
-    },
-    isPhone && {
-      value: 'comments',
-      label: 'Comments',
-      iconLeft: 'lucide-message-square',
-      type: 'comment',
-    },
-    isPhone && details,
-    has('call') && {
-      value: 'calls',
-      label: 'Calls',
-      iconLeft: 'lucide-phone',
-      type: 'call',
-    },
-    has('task') && {
-      value: 'tasks',
-      label: 'Tasks',
-      iconLeft: 'lucide-square-check',
-      type: 'task',
-    },
-    has('note') && {
-      value: 'notes',
-      label: 'Notes',
-      iconLeft: 'lucide-notebook-pen',
-      type: 'note',
-    },
-    {
-      value: 'attachments',
-      label: 'Attachments',
-      iconLeft: 'lucide-paperclip',
-    },
-    connections.length &&
-      !hasConnectionsSection && {
+  const tabs = [
+    !isPhone && [details, true],
+    [
+      {
+        value: 'activity',
+        label: 'Activity',
+        iconLeft: 'lucide-activity',
+        hiddenTypes: ['task'],
+      },
+      true,
+    ],
+    [
+      withAction(
+        {
+          value: 'emails',
+          label: 'Emails',
+          iconLeft: 'lucide-mail',
+          type: 'email',
+        },
+        true,
+      ),
+      hasEmail(meta),
+    ],
+    // a desktop's Comments tab is off until a page script shows it
+    [
+      isPhone
+        ? withAction(COMMENTS_TAB, true)
+        : { ...withAction(COMMENTS_TAB, true), defaultHidden: true },
+      true,
+    ],
+    isPhone && [details, true],
+    [
+      withAction(
+        {
+          value: 'calls',
+          label: 'Calls',
+          iconLeft: 'lucide-phone',
+          type: 'call',
+        },
+        canLogCall,
+      ),
+      has('call') || isAlwaysShown('calls', canLogCall),
+    ],
+    [
+      withAction(
+        {
+          value: 'tasks',
+          label: 'Tasks',
+          iconLeft: 'lucide-square-check',
+          type: 'task',
+        },
+        can.task,
+      ),
+      has('task') || isAlwaysShown('tasks', can.task),
+    ],
+    [
+      withAction(
+        {
+          value: 'notes',
+          label: 'Notes',
+          iconLeft: 'lucide-notebook-pen',
+          type: 'note',
+          pinnedLast: true,
+        },
+        can.note,
+      ),
+      has('note') || isAlwaysShown('notes', can.note),
+    ],
+    [
+      withAction(
+        {
+          value: 'attachments',
+          label: 'Attachments',
+          iconLeft: 'lucide-paperclip',
+        },
+        can.upload,
+      ),
+      true,
+    ],
+    [
+      {
         value: 'connections',
         label: 'Connections',
         iconLeft: 'lucide-link',
       },
+      Boolean(connections.length) && !hasConnectionsSection,
+    ],
   ].filter(Boolean)
+  // `withHidden` keeps the tabs this record does not show, as `condition: false`
+  return tabs
+    .filter(([, isShown]) => isShown || withHidden)
+    .map(([tab, isShown]) => (isShown ? tab : { ...tab, condition: false }))
+}
+
+// the action's icon is its tab's, which Activity's New menu shows
+function withAction(tab, canAdd) {
+  if (!canAdd) return tab
+  return { ...tab, action: { ...TAB_ACTIONS[tab.value], icon: tab.iconLeft } }
+}
+
+/**
+ * The tabs with Activity's `+ New` menu: every other tab's action that is
+ * one action, not a menu, in tab order, by its `menuLabel`, or the
+ * `menuItem` a tab names for the menu instead. On a desktop with no
+ * Comments tab, as Activity holds the comments, Comment follows Email.
+ */
+export function addActivityMenu(tabs, { isPhone = false } = {}) {
+  const actions = tabs
+    .filter((tab) => tab.value !== 'activity')
+    .map((tab) => tab.menuItem || (isOneAction(tab.action) && tab.action))
+    .filter(Boolean)
+  const hasComments = tabs.some((tab) => tab.value === 'comments')
+  if (!isPhone && !hasComments) {
+    const email = actions.findIndex((action) => action.key === 'email')
+    actions.splice(email + 1, 0, withAction(COMMENTS_TAB, true).action)
+  }
+  if (!actions.length) return tabs
+  // a short label keeps the tab's own as `fullLabel`, for a right-click
+  // menu, which has no `New` before it
+  const items = actions.map((action) =>
+    action.menuLabel
+      ? { ...action, label: action.menuLabel, fullLabel: action.label }
+      : action,
+  )
+  return tabs.map((tab) =>
+    tab.value === 'activity'
+      ? { ...tab, action: { label: 'New', items } }
+      : tab,
+  )
+}
+
+function isOneAction(action) {
+  return Boolean(action && !action.items && (action.run || action.key))
 }
 
 /**
@@ -213,20 +383,60 @@ export function getTabActivities(activities, tab) {
 }
 
 /**
+ * The feed's rows with the pinned ones (`data.pinned`, such as a pinned note)
+ * moved to its newest end, where the feed opens: read from there, pinned rows
+ * come first, then the newest. Each part keeps its order.
+ */
+export function movePinnedToEnd(rows) {
+  const isPinned = (row) => Boolean(row.data?.pinned)
+  return [...rows.filter((row) => !isPinned(row)), ...rows.filter(isPinned)]
+}
+
+/**
  * The side panel's quick actions in row order. Email (where the doctype takes
  * email) and Comment wear their labels while the panel is wide enough; the
- * rest are icons. Attach only on a record the user may change; Print only
- * with print permission.
+ * rest are icons. Email is `defaultHidden`, as the composer writes one too: it
+ * shows once a page script sets `quickActions.email.hidden: false`. Find a
+ * field (⌘J) only on a computer. Attach only on a record the user may change;
+ * Print only with print permission. New task and New note, where the user
+ * may add one, stay in the ⋯ menu (`menuOnly`): the Tasks and Notes tabs hold
+ * them too. Each names the key that runs it (`shortcut`).
  */
-export function getPanelQuickActions({ canEmail, canAttach, canPrint }) {
+export function getPanelQuickActions({
+  canEmail,
+  canAttach,
+  canPrint,
+  canTask,
+  canNote,
+  canFindField,
+}) {
   return [
-    canEmail && { key: 'email', label: 'Email', icon: 'lucide-mail' },
-    { key: 'comment', label: 'Comment', icon: 'lucide-message-square' },
+    canEmail && {
+      key: 'email',
+      label: 'Email',
+      icon: 'lucide-mail',
+      defaultHidden: true,
+      shortcut: SHORTCUTS.email,
+    },
+    {
+      key: 'comment',
+      label: 'Comment',
+      icon: 'lucide-message-square',
+      shortcut: SHORTCUTS.comment,
+    },
+    canFindField && {
+      key: 'findField',
+      label: 'Find a field',
+      icon: 'lucide-search',
+      iconOnly: true,
+      shortcut: SHORTCUTS.findField,
+    },
     canAttach && {
       key: 'attach',
       label: 'Attach a file',
       icon: 'lucide-paperclip',
       iconOnly: true,
+      shortcut: SHORTCUTS.attach,
     },
     canPrint && {
       key: 'print',
@@ -239,6 +449,20 @@ export function getPanelQuickActions({ canEmail, canAttach, canPrint }) {
       label: 'Copy link',
       icon: 'lucide-link',
       iconOnly: true,
+    },
+    canTask && {
+      key: 'task',
+      label: 'New task',
+      icon: 'lucide-square-check',
+      menuOnly: true,
+      shortcut: SHORTCUTS.task,
+    },
+    canNote && {
+      key: 'note',
+      label: 'New note',
+      icon: 'lucide-notebook-pen',
+      menuOnly: true,
+      shortcut: SHORTCUTS.note,
     },
   ].filter(Boolean)
 }
@@ -342,6 +566,34 @@ export function getWritableChanges(meta, doc, originalDoc) {
     }
   }
   return changes
+}
+
+/**
+ * An old setupForm script's `updateField`, as the v16 Lead and Deal pages gave
+ * it: `(name, value)`, `([names])`, which clears each one, or `({ name: value
+ * })`. It saves the record, calls `onSaved` after the save, and puts the old
+ * values back when the save fails.
+ */
+export function createUpdateField(document, onSaved) {
+  return (name, value) => {
+    const values = getUpdateValues(name, value)
+    const oldValues = {}
+    for (const field of Object.keys(values)) {
+      oldValues[field] = document.doc[field]
+    }
+    Object.assign(document.doc, values)
+    return document.save.submit(null, {
+      onSuccess: onSaved,
+      onError: () => Object.assign(document.doc, oldValues),
+    })
+  }
+}
+
+function getUpdateValues(name, value) {
+  if (Array.isArray(name)) {
+    return Object.fromEntries(name.map((field) => [field, '']))
+  }
+  return typeof name === 'string' ? { [name]: value } : name
 }
 
 /**

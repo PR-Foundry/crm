@@ -1,11 +1,16 @@
 import { isLayerHash } from '@/utils/layerHash'
 
+// a record dialog's hash ("#call-logs/<name>") opens the record page's tab of that doctype
+const DIALOG_TABS = { 'call-logs': 'calls' }
+
 // "#notes/<note>" opens the Notes tab at that note; "#<name>" is a tab or a timeline row.
 // A layer's hash ("#settings/<page>", "#search") names neither.
 export function parseActivityHash(hash) {
   if (isLayerHash(hash)) return { tab: '', anchor: '' }
-  const [tab, anchor = tab] = (hash || '').replace(/^#/, '').split('/')
-  return { tab, anchor }
+  // a record dialog's hash may end in ?standard=1 (utils/recordDialog)
+  const address = (hash || '').replace(/^#/, '').split('?')[0]
+  const [word, anchor = word] = address.split('/')
+  return { tab: DIALOG_TABS[word] || word, anchor }
 }
 
 export function activityHashFor(hit) {
